@@ -38,7 +38,7 @@ max_mode = max(modes, key=lambda mode: mode["size"])
 print(f"Using Max Resolution: {max_mode['size']}")
 
 # Configure camera
-video_config = picam2.create_video_configuration(main={'size': max_mode["size"]})
+video_config = picam2.create_video_configuration(main={'size': (2560, 1440)})
 picam2.configure(video_config)
 encoder = MJPEGEncoder()
 encoder.output = FileOutput(output)
