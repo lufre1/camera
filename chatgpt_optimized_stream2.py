@@ -4,9 +4,12 @@ from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 import io
 import time
+import os
+import cv2
 from flask import Flask, Response
 from flask_restful import Resource, Api
 from threading import Condition, Thread, Lock
+import numpy as np
 
 # Initialize Flask app
 app = Flask(__name__)
@@ -96,7 +99,45 @@ class VideoFeed(Resource):
         return Response(genFrames(),
                         mimetype='multipart/x-mixed-replace; boundary=frame')
 
+#################################################################
+# 		capture image					#
+#################################################################
+# Ensure timelapse directory exists
+timelapse_dir = "/home/pi/Desktop/timelapse"
+os.makedirs(timelapse_dir, exist_ok=True)
+
+def is_mostly_black(image_path, threshold=10, black_ratio=0.9):
+    """Check if the image is mostly black"""
+    image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)  # Load in grayscale
+    if image is None:
+        return True  # Assume black if image failed to load
+
+    black_pixels = np.sum(image < threshold)
+    total_pixels = image.size
+    return (black_pixels / total_pixels) > black_ratio  # True if mostly black
+
+class CaptureImage(Resource):
+    def get(self):
+        timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        temp_filename = f"/tmp/temp_capture.png"
+        final_filename = f"{timelapse_dir}/capture_{timestamp}.png"
+
+        print("Capturing image...")
+        picam2.capture_file(temp_filename)
+        print(f"Image saved to {temp_filename}")
+
+        if is_mostly_black(temp_filename):
+            os.remove(temp_filename)  # Delete dark images
+            return {"status": "skipped", "reason": "mostly black image"}
+
+        os.rename(temp_filename, final_filename)
+        print(f"Image moved to {final_filename}")
+        return {"status": "success", "filename": final_filename}
+
+
+api.add_resource(CaptureImage, '/capture')
 api.add_resource(VideoFeed, '/cam')
+# api.add_resource(VideoFeed, '/')
 
 # Run Flask app
 if __name__ == '__main__':
