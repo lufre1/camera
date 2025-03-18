@@ -119,19 +119,28 @@ def is_mostly_black(image_path, threshold=10, black_ratio=0.9):
 class CaptureImage(Resource):
     def get(self):
         timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-        temp_filename = f"/tmp/temp_capture.png"
+        # temp_filename = f"/tmp/temp_capture.png"
         final_filename = f"{timelapse_dir}/capture_{timestamp}.png"
 
         print("Capturing image...")
-        picam2.capture_file(temp_filename)
-        print(f"Image saved to {temp_filename}")
+        global picam2
+        if picam2.started:
+            print("Stopping camera stream (no viewers)...")
+            picam2.stop_encoder()
+            picam2.stop()
+        time.sleep(1)
+        picam2.start()
+        # picam2.start_encoder(encoder)
+        picam2.capture_file(final_filename)
+        print(f"Image saved to {final_filename}")
+        stop_camera()
 
-        if is_mostly_black(temp_filename):
-            os.remove(temp_filename)  # Delete dark images
+        if is_mostly_black(final_filename):
+            os.remove(final_filename)  # Delete dark images
             return {"status": "skipped", "reason": "mostly black image"}
 
-        os.rename(temp_filename, final_filename)
-        print(f"Image moved to {final_filename}")
+        # os.rename(temp_filename, final_filename)
+        # print(f"Image moved to {final_filename}")
         return {"status": "success", "filename": final_filename}
 
 
