@@ -130,7 +130,7 @@ class CaptureImage(Resource):
             picam2.stop()
         time.sleep(1)
         picam2.start()
-        time.sleep(1)
+        time.sleep(2)
         # picam2.start_encoder(encoder)
         picam2.capture_file(final_filename)
         print(f"Image saved to {final_filename}")
