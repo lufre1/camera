@@ -7,7 +7,7 @@ import glob
 import cv2
 import re
 from tqdm import tqdm
-
+import camera.util as util
 
 
 def extract_red_display_roi(image):
@@ -99,7 +99,7 @@ def main(paths, debug):
         }
         img = cv2.imread(path)
 
-        cropped = extract_red_display_roi(img)
+        cropped = util.extract_red_display_roi(img)
         if debug and np.any(cropped):
             out_path = path.replace(".png", "_cropped.png")
             cv2.imwrite(out_path, cropped)

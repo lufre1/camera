@@ -8,80 +8,81 @@ import cv2
 import re
 from tqdm import tqdm
 import keras_ocr # <<< Added Keras OCR
+import camera.util as util
 
 # --- extract_red_display_roi function (Keep as is or use refined version) ---
 # Use the version with the refined HSV ranges suggested previously
-def extract_red_display_roi(image):
-    """Laser-focused red LED detection and cropping."""
-    if image is None:
-        print("Error: Input image is None.")
-        return None
+# def extract_red_display_roi(image):
+#     """Laser-focused red LED detection and cropping."""
+#     if image is None:
+#         print("Error: Input image is None.")
+#         return None
 
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+#     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    # Wider, more tolerant red color mask
-    lower_red1 = np.array([0, 70, 70])
-    upper_red1 = np.array([10, 255, 255])
-    lower_red2 = np.array([170, 70, 70])
-    upper_red2 = np.array([180, 255, 255])
+#     # Wider, more tolerant red color mask
+#     lower_red1 = np.array([0, 70, 70])
+#     upper_red1 = np.array([10, 255, 255])
+#     lower_red2 = np.array([170, 70, 70])
+#     upper_red2 = np.array([180, 255, 255])
 
-    mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
-    mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
-    red_mask = cv2.bitwise_or(mask1, mask2)
+#     mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
+#     mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
+#     red_mask = cv2.bitwise_or(mask1, mask2)
 
-    # Debug mask (optional)
-    # cv2.imwrite("debug_mask.png", red_mask)
+#     # Debug mask (optional)
+#     # cv2.imwrite("debug_mask.png", red_mask)
 
-    # Morphological cleaning on the mask
-    kernel_open = np.ones((3, 3), np.uint8)
-    kernel_dilate = np.ones((5, 5), np.uint8) # Slightly larger dilation kernel
-    red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel_open, iterations=2)
-    red_mask = cv2.GaussianBlur(red_mask, (5, 5), sigmaX=0)
-    red_mask = cv2.dilate(red_mask, kernel_dilate, iterations=2) # Increased iterations
+#     # Morphological cleaning on the mask
+#     kernel_open = np.ones((3, 3), np.uint8)
+#     kernel_dilate = np.ones((5, 5), np.uint8) # Slightly larger dilation kernel
+#     red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel_open, iterations=2)
+#     red_mask = cv2.GaussianBlur(red_mask, (5, 5), sigmaX=0)
+#     red_mask = cv2.dilate(red_mask, kernel_dilate, iterations=2) # Increased iterations
 
-    contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+#     contours, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    candidate_contours = []
-    min_area = 100 # Adjusted min area
-    min_aspect = 1.0 # Adjusted aspect ratio range
-    max_aspect = 15.0
+#     candidate_contours = []
+#     min_area = 100 # Adjusted min area
+#     min_aspect = 1.0 # Adjusted aspect ratio range
+#     max_aspect = 15.0
 
-    for cnt in contours:
-        x, y, w, h = cv2.boundingRect(cnt)
-        # Calculate aspect ratio relative to the *rotated* frame later if needed
-        # For initial ROI finding, this aspect ratio (h/w of contour box) is okay
-        aspect_ratio_roi = h / float(w) if w > 0 else 0
-        area = cv2.contourArea(cnt)
+#     for cnt in contours:
+#         x, y, w, h = cv2.boundingRect(cnt)
+#         # Calculate aspect ratio relative to the *rotated* frame later if needed
+#         # For initial ROI finding, this aspect ratio (h/w of contour box) is okay
+#         aspect_ratio_roi = h / float(w) if w > 0 else 0
+#         area = cv2.contourArea(cnt)
 
-        # Filter based on area and aspect ratio - tuning might be needed
-        # We are looking for individual digit segments here primarily
-        if area > 50: # Focus more on area first
-             candidate_contours.append(cv2.boundingRect(cnt)) # Store bounding box directly
+#         # Filter based on area and aspect ratio - tuning might be needed
+#         # We are looking for individual digit segments here primarily
+#         if area > 50: # Focus more on area first
+#              candidate_contours.append(cv2.boundingRect(cnt)) # Store bounding box directly
 
-    if not candidate_contours:
-        print("No contours found for ROI")
-        return None
+#     if not candidate_contours:
+#         print("No contours found for ROI")
+#         return None
 
-    # Merge all candidate boxes to form the display ROI
-    x_min = min(x for (x, y, w, h) in candidate_contours)
-    y_min = min(y for (x, y, w, h) in candidate_contours)
-    x_max = max(x + w for (x, y, w, h) in candidate_contours)
-    y_max = max(y + h for (x, y, w, h) in candidate_contours)
+#     # Merge all candidate boxes to form the display ROI
+#     x_min = min(x for (x, y, w, h) in candidate_contours)
+#     y_min = min(y for (x, y, w, h) in candidate_contours)
+#     x_max = max(x + w for (x, y, w, h) in candidate_contours)
+#     y_max = max(y + h for (x, y, w, h) in candidate_contours)
 
-    # Add padding to ensure entire digits are captured
-    padding = 10 # Increased padding slightly
-    x_min = max(x_min - padding, 0)
-    y_min = max(y_min - padding, 0)
-    x_max = min(x_max + padding, image.shape[1])
-    y_max = min(y_max + padding, image.shape[0])
+#     # Add padding to ensure entire digits are captured
+#     padding = 10 # Increased padding slightly
+#     x_min = max(x_min - padding, 0)
+#     y_min = max(y_min - padding, 0)
+#     x_max = min(x_max + padding, image.shape[1])
+#     y_max = min(y_max + padding, image.shape[0])
 
-    cropped = image[y_min:y_max, x_min:x_max]
+#     cropped = image[y_min:y_max, x_min:x_max]
 
-    if cropped is None or cropped.size == 0:
-        print(f"Warning: Cropping resulted in an empty image slice ({y_min}:{y_max}, {x_min}:{x_max})")
-        return None
+#     if cropped is None or cropped.size == 0:
+#         print(f"Warning: Cropping resulted in an empty image slice ({y_min}:{y_max}, {x_min}:{x_max})")
+#         return None
 
-    return cropped
+#     return cropped
 
 # --- NEW OCR Function using Keras OCR ---
 def ocr_display_keras(image_crop, pipeline, args):
@@ -185,7 +186,7 @@ def main(paths, debug):
                 continue
 
             # 1. Extract the display region
-            cropped = extract_red_display_roi(img)
+            cropped = util.extract_red_display_roi(img)
 
             if debug and cropped is not None:
                  try:

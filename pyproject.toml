@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64.0.0"] # Minimum setuptools version
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "camera" # Replace with your package name
+version = "0.1.0"
+description = "My collection of camera functions" # Short description
+authors = [
+  { name = "luca", email = "your_email@example.com" }, # Replace with your info
+]
+
+[project.urls]
+Homepage = "https://github.com/lufre1/camera"
+
+[tool.setuptools]
+packages = ["camera"] # Explicitly list your packages
