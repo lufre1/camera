@@ -1,4 +1,5 @@
 # infer.py
+import pandas as pd
 import torch
 import torch.nn.functional as F
 import torchvision.transforms as transforms
@@ -6,15 +7,21 @@ import os
 import cv2
 import numpy as np
 from model import OCRRegressionModel # OCRModel
-from lcd_dataset import preprocess_image
+from lcd_dataset import preprocess_image, LCDDigitDataset
 
+# dataset mean: 36.253125, std: 13.852727328417458
+MEAN = 36.253125
+STD = 13.852727328417458
 
-def infer(model_path, image_paths, input_shape=(1, 128, 128)):
+def infer(model_path, image_paths, input_shape=(1, 128, 128), args=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = OCRRegressionModel(input_shape=input_shape)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.to(device)
     model.eval()
+    dataset = LCDDigitDataset(csv_path=args.csv_path, image_dir=args.img_path, shape=input_shape)
+    label_df = pd.read_csv(args.csv_path)
+    label_map = {row['filename']: row['label'] for _, row in label_df.iterrows()}
 
     if isinstance(image_paths, str):
         image_paths = [image_paths]
@@ -22,13 +29,23 @@ def infer(model_path, image_paths, input_shape=(1, 128, 128)):
     for img_path in image_paths:
         img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
         preprocessed = preprocess_image(img, shape=input_shape[1:])  # shape: (H, W)
+        #normalize to [0, 1]
+        preprocessed = preprocessed / 255.0
+        print("range of img values", np.min(preprocessed), np.max(preprocessed))
         tensor_img = torch.tensor(preprocessed).unsqueeze(0).unsqueeze(0).float().to(device)  # (1, 1, H, W)
 
         with torch.no_grad():
-            pred = model(tensor_img)  # (1,)
-            value = pred.item()
-
-        print(f"{os.path.basename(img_path)}: {value:.4f}")
+            # pred = model(tensor_img)  # (1,)
+            # value = pred.item()
+            raw_pred = model(tensor_img)
+            value = raw_pred.item() # * dataset.std + dataset.mean
+        filename = os.path.basename(img_path)
+        label = label_map.get(filename, None)
+        if label is not None:
+            print(f"{filename}: pred={value:.4f}, label={label:.4f}")
+        else:
+            print(f"{filename}: pred={value:.4f}, label=UNKNOWN")
+        #print(f"{os.path.basename(img_path)}: {value:.4f}")
 
 if __name__ == "__main__":
     import argparse
@@ -37,6 +54,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", "-m", default="/home/pi/Desktop/camera/models/ocr_model_best.pth")
     parser.add_argument("--img_path", "-i", default="/home/pi/Desktop/lcd_dataset/images/")
+    parser.add_argument("--csv_path", "-c", default="/home/pi/Desktop/lcd_dataset/labels.csv")
     parser.add_argument("--shape", "-s", default="1,128,128", help="Input shape as comma-separated values, e.g. 1,128,128")
     args = parser.parse_args()
 
@@ -48,7 +66,7 @@ if __name__ == "__main__":
     else:
         images = [args.img_path]
 
-    infer(model_path=args.model, image_paths=images, input_shape=input_shape)
+    infer(model_path=args.model, image_paths=images, input_shape=input_shape, args=args)
 
 # ----------------------------------------------
 #           classifcation model

@@ -6,13 +6,43 @@ import torch.nn.functional as F
 class OCRRegressionModel(nn.Module):
     def __init__(self, input_shape=(1, 32, 128)):
         super(OCRRegressionModel, self).__init__()
+        # self.cnn = nn.Sequential(
+        #     nn.Conv2d(1, 64, 3, padding=1),
+        #     nn.ReLU(),
+        #     nn.MaxPool2d(2, 2),
+        #     nn.Conv2d(64, 128, 3, padding=1),
+        #     nn.ReLU(),
+        #     nn.MaxPool2d(2, 2),
+        # )
+
+        # model that always predicts ~39.5
+        # self.cnn = nn.Sequential(
+        #     nn.Conv2d(1, 64, 3, padding=1),
+        #     nn.BatchNorm2d(64),
+        #     nn.ReLU(),
+        #     nn.MaxPool2d(2, 2),
+            
+        #     nn.Conv2d(64, 128, 3, padding=1),
+        #     nn.BatchNorm2d(128),
+        #     nn.ReLU(),
+        #     nn.MaxPool2d(2, 2),
+
+        #     nn.Conv2d(128, 256, 3, padding=1),
+        #     nn.BatchNorm2d(256),
+        #     nn.ReLU(),
+        #     nn.AdaptiveAvgPool2d((1, 1))
+        # )
+
         self.cnn = nn.Sequential(
-            nn.Conv2d(1, 64, 3, padding=1),
-            nn.ReLU(),
+            nn.Conv2d(1, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(),
+            nn.Conv2d(32, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(),
             nn.MaxPool2d(2, 2),
-            nn.Conv2d(64, 128, 3, padding=1),
-            nn.ReLU(),
+
+            nn.Conv2d(64, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(),
             nn.MaxPool2d(2, 2),
+
+            nn.Conv2d(128, 256, 3, padding=1), nn.BatchNorm2d(256), nn.ReLU(),
+            nn.AdaptiveAvgPool2d((4, 4))  # adaptive pooling ensures fixed size output
         )
 
         with torch.no_grad():
@@ -20,10 +50,15 @@ class OCRRegressionModel(nn.Module):
             cnn_out = self.cnn(dummy)
             self.flatten_size = cnn_out.view(1, -1).size(1)
 
+        # self.fc = nn.Sequential(
+        #     nn.Linear(self.flatten_size, 128),
+        #     nn.ReLU(),
+        #     nn.Linear(128, 1)
+        # )
         self.fc = nn.Sequential(
-            nn.Linear(self.flatten_size, 128),
+            nn.Linear(self.flatten_size, 64),
             nn.ReLU(),
-            nn.Linear(128, 1)
+            nn.Linear(64, 1)
         )
 
     def forward(self, x):
