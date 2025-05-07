@@ -10,7 +10,7 @@ import random
 def preprocess_image(img, shape=(128, 128), scaler=None):
     """ Resize image to fixed height, proportional width (maintain aspect ratio) """
     if scaler is None:
-        scaler = Scaler()
+        scaler = None #Scaler()
     if len(shape) == 3:
         shape = shape[1:]
     resized = cv2.resize(img, shape)
@@ -29,28 +29,35 @@ class LCDDigitDataset(Dataset):
         self.chars = "0123456789."
         self.scaler = Scaler()
 
-        self.mean = self.labels['label'].mean()
-        self.std = self.labels['label'].std()
-        print(f"dataset mean: {self.mean}, std: {self.std}")
+        self.labels_mean = self.labels['label'].mean()
+        self.labels_std = self.labels['label'].std()
+        # print(f"dataset mean: {self.mean}, std: {self.std}")
 
         if transform is not None:
             self.transform = transform
         else:
             # Default augmentations for grayscale # EASY
-            self.transform = transforms.Compose([
-                transforms.ToPILImage(),
-                transforms.ColorJitter(brightness=0.1, contrast=0.1),  # Safe for LCD screens
-                transforms.ToTensor(),
-            ])
-            # Default augmentations for grayscale # AGGRESSIVE
             # self.transform = transforms.Compose([
             #     transforms.ToPILImage(),
-            #     transforms.RandomApply([
-            #         transforms.RandomRotation(5),
-            #         transforms.RandomAffine(degrees=0, translate=(0.02, 0.02)),
-            #     ], p=0.5),
-            #     transforms.ToTensor(),  # Converts to (C, H, W) and normalizes to [0,1]
+            #     transforms.ColorJitter(brightness=0.1, contrast=0.1),  # Safe for LCD screens
+            #     transforms.ToTensor(),
             # ])
+            # Default augmentations for grayscale # AGGRESSIVE
+            self.transform = transforms.Compose([
+                transforms.ToPILImage(),
+                transforms.ColorJitter(brightness=0.1, contrast=0.1),
+                transforms.RandomApply([
+                    transforms.RandomRotation(5),
+                    transforms.RandomAffine(
+                        degrees=0,
+    	                translate=(0.02, 0.02),
+                        scale=(0.98, 1.02),
+                        # shear=2
+                    ),
+                    transforms.RandomPerspective(distortion_scale=0.05, p=0.3),
+                ], p=0.5),
+                transforms.ToTensor(),  # Converts to (C, H, W) and normalizes to [0,1]
+            ])
 
     def __len__(self):
         return len(self.labels)
@@ -73,8 +80,8 @@ class LCDDigitDataset(Dataset):
 
         # You are doing float regression for now
         label_value = float(label_text)
-        # label_tensor = torch.tensor((label_value - self.mean) / self.std, dtype=torch.float32)
-        label_tensor = torch.tensor(label_value, dtype=torch.float32)
+        label_tensor = torch.tensor((label_value - self.labels_mean) / self.labels_std, dtype=torch.float32)
+        # label_tensor = torch.tensor(label_value, dtype=torch.float32)
 
         return image, label_tensor
     

@@ -3,6 +3,23 @@ import cv2
 import numpy as np
 
 
+def preprocess_image(img):
+    img = turn_clockwise(img)
+    # print("iamge shape", img.shape)
+    mask = extract_red_regions(img)
+
+    cropped = get_high_density_crop_sliding_window(img, mask)
+    if cropped is not None:
+        preprocessed = preprocess_for_ocr(cropped, descew=-3)
+        # split into left and right halves
+        h, w = preprocessed.shape
+        mid = w // 2
+        left_half = preprocessed[:, :mid]
+        right_half = preprocessed[:, mid:]
+        return left_half, right_half
+    else:
+        return None, None
+
 def turn_clockwise(image):
     rotated = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
     return rotated
