@@ -1,5 +1,6 @@
 import argparse
-import csv
+from sklearn.model_selection import train_test_split
+from torch.utils.data import Subset
 import os
 import cv2
 import numpy as np
@@ -19,7 +20,7 @@ def collate_fn(batch):
     return images, labels
 
 class EarlyStopper:
-    def __init__(self, patience=15, min_delta=1e-4):
+    def __init__(self, patience=10, min_delta=1e-3):
         self.patience = patience
         self.min_delta = min_delta
         self.counter = 0
@@ -41,8 +42,20 @@ def train(img_path, csv_path, shape, args):
     # Path to the log file
     log_path = os.path.join("logs", f"{args.name}_ps{shape_string}.log")
 
-    dataset = LCDDigitDataset(csv_path, img_path, shape=shape)
-    loader = DataLoader(dataset, batch_size=8, shuffle=True, collate_fn=collate_fn)
+    full_dataset = LCDDigitDataset(csv_path, img_path, shape=shape)
+
+    # Split into training and validation sets
+    indices = list(range(len(full_dataset)))
+    train_indices, val_indices = train_test_split(indices, test_size=0.2, random_state=42)
+
+    train_dataset = Subset(full_dataset, train_indices)
+    val_dataset = Subset(full_dataset, val_indices)
+
+    train_loader = DataLoader(train_dataset, batch_size=8, shuffle=True, collate_fn=collate_fn)
+    val_loader = DataLoader(val_dataset, batch_size=8, shuffle=False, collate_fn=collate_fn)
+
+    # Create models directory if needed
+    os.makedirs("models", exist_ok=True)
 
     models_path = os.path.join("models", f"{args.name}_ps{shape_string}")
     os.makedirs(models_path, exist_ok=True)
@@ -97,26 +110,23 @@ def train(img_path, csv_path, shape, args):
         model.train()
         epoch_loss = 0
 
-        for images, labels in tqdm(loader):
-            # save images from epoch 1 to current dir
-            # if epoch % 2 == 0:
-            #     for i, img in enumerate(images):
-            #         arr = ((img.squeeze().numpy() * dataset.std/255 + dataset.mean/255) * 255).astype(np.uint8)
-            #         cv2.imwrite(f"epoch_{epoch}_image_{i}.png", arr)
+        for images, labels in tqdm(train_loader):
+            # save images debug
             images = images.to(device)
             labels = labels.to(device)
 
             preds = model(images)
-            print("preds and labels\n",
-                  preds * dataset.labels_std + dataset.labels_mean,
-                  "\n",
-                  labels * dataset.labels_std + dataset.labels_mean)
             # debug
-            # print("pred", preds[:5])
-            # print("label", labels[:5])
+            if args.debug:
+                print("preds and labels\n",
+                    preds * full_dataset.labels_std + full_dataset.labels_mean,
+                    "\n",
+                    labels * full_dataset.labels_std + full_dataset.labels_mean
+                )
 
             loss = criterion(preds, labels)
-            print("loss of batch:", loss.item())
+            if args.debug:
+                print("loss of batch:", loss.item())
 
             optimizer.zero_grad()
             loss.backward()
@@ -126,18 +136,35 @@ def train(img_path, csv_path, shape, args):
             optimizer.step()
 
             epoch_loss += loss.item()
+        if args.debug:
+            os.makedirs("epoch_images", exist_ok=True)
+            for i, img in enumerate(images):
+                arr = (img.squeeze().numpy() * 255).astype(np.uint8)
+                cv2.imwrite(os.path.join("epoch_images", f"epoch_{epoch}_image_{i}.png"), arr)
+        avg_train_loss = epoch_loss / len(train_loader)
+        # print(f"Epoch {epoch + 1} - Avg Loss: {avg_train_loss:.4f}")
 
-        avg_loss = epoch_loss / len(loader)
-        print(f"Epoch {epoch + 1} - Avg Loss: {avg_loss:.4f}")
+        scheduler.step(avg_train_loss)  # Step the scheduler
 
-        scheduler.step(avg_loss)  # Step the scheduler
+        # ---------------------------
+        # Validation Loop
+        # ---------------------------
+        model.eval()
+        val_loss = 0
+        with torch.no_grad():
+            for images, labels in val_loader:
+                images, labels = images.to(device), labels.to(device)
+                preds = model(images)
+                loss = criterion(preds, labels)
+                val_loss += loss.item()
+        avg_val_loss = val_loss / len(val_loader)
 
-        # Save latest model
-        # torch.save(model.state_dict(), os.path.join(models_path, "ocr_model_latest.pth"))
-
+        print(f"Epoch {epoch + 1} - Train Loss: {avg_train_loss:.4f} | Val Loss: {avg_val_loss:.4f}")
+        scheduler.step(avg_val_loss)
+        
         # Save best model
-        if avg_loss < best_loss:
-            best_loss = avg_loss
+        if avg_val_loss < best_loss:
+            best_loss = avg_val_loss
             torch.save({
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
@@ -152,7 +179,7 @@ def train(img_path, csv_path, shape, args):
                     print(f"Best model saved at epoch {epoch + 1} with loss {best_loss:.4f}")
 
         # Check early stopping
-        if early_stopper.check(avg_loss):
+        if early_stopper.check(avg_val_loss):
             print(f"Early stopping triggered at epoch {epoch + 1}")
             break
 
@@ -165,7 +192,8 @@ if __name__ == "__main__":
     argsparser.add_argument("--epochs", "-e", default=500, type=int)
     argsparser.add_argument("--optimizer", "-o", default="adam", choices=["adam", "sgd"])
     argsparser.add_argument("--lr", type=float, default=5e-4) # 0.005
-    argsparser.add_argument("--patience", type=int, default=10)
+    argsparser.add_argument("--patience", type=int, default=150)
+    argsparser.add_argument("--debug", "-d", action="store_true", default=False)
     args = argsparser.parse_args()
 
     train(img_path=args.img_path, csv_path=args.csv_path, shape=args.shape, args=args)

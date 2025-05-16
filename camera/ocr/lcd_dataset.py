@@ -56,7 +56,9 @@ class LCDDigitDataset(Dataset):
                     ),
                     transforms.RandomPerspective(distortion_scale=0.05, p=0.3),
                 ], p=0.5),
+                transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0)),
                 transforms.ToTensor(),  # Converts to (C, H, W) and normalizes to [0,1]
+                # transforms.Lambda(lambda x: x + 0.01 * torch.randn_like(x)),
             ])
 
     def __len__(self):
@@ -81,6 +83,7 @@ class LCDDigitDataset(Dataset):
         # You are doing float regression for now
         label_value = float(label_text)
         label_tensor = torch.tensor((label_value - self.labels_mean) / self.labels_std, dtype=torch.float32)
+        # label_tensor = torch.tensor(label_value / 100, dtype=torch.float32)
         # label_tensor = torch.tensor(label_value, dtype=torch.float32)
 
         return image, label_tensor
