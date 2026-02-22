@@ -19,9 +19,12 @@ api = Api(app)
 # --- AI STATE VARIABLES ---
 ai_enabled = True
 current_model_name = "yolo11n.pt"
-print(f"Loading initial model: {current_model_name}...")
+print(f"Loading initial YOLO model: {current_model_name}...")
 model = YOLO(current_model_name)
 model_lock = Lock()  
+
+# --- OCR STATE VARIABLES (Lazy Loaded) ---
+ocr_engines = {'easyocr': None, 'paddleocr': None}
 
 # Shared buffer for streaming
 class StreamingOutput(io.BufferedIOBase):
@@ -125,42 +128,62 @@ HTML_PAGE = """
     <title>Pi 5 AI Dashboard</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 20px; background-color: #f4f4f9; }
-        .controls { background: white; padding: 15px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-bottom: 20px; display: inline-block; }
-        button { padding: 8px 16px; cursor: pointer; border: none; border-radius: 4px; background-color: #007bff; color: white; font-weight: bold; }
+        .controls { background: white; padding: 15px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-bottom: 20px; display: inline-block; vertical-align: top;}
+        button { padding: 8px 16px; cursor: pointer; border: none; border-radius: 4px; background-color: #007bff; color: white; font-weight: bold; margin-right: 5px;}
         button:hover { background-color: #0056b3; }
-        select { padding: 8px; }
+        .ocr-btn { background-color: #ff9900; }
+        .ocr-btn:hover { background-color: #cc7a00; }
+        select { padding: 8px; margin-right: 5px;}
         .warning { color: red; font-size: 0.9em; margin-top: 10px; max-width: 400px;}
         .full-screen-btn { background-color: #28a745; margin-top: 15px; display: block; text-align: center; text-decoration: none; padding: 10px; border-radius: 4px; color: white; font-weight: bold;}
         .full-screen-btn:hover { background-color: #218838; }
+        .ocr-result-box { margin-top: 10px; padding: 10px; background: #e9ecef; border-radius: 4px; font-family: monospace; font-size: 1.2em; min-height: 24px;}
     </style>
 </head>
 <body>
     <h2>Raspberry Pi 5 Live AI Stream</h2>
     
-    <div class="controls">
-        <div style="margin-bottom: 15px;">
-            <strong>AI Detection: </strong>
-            <button onclick="toggleAI()">Turn ON / OFF</button>
-            <span id="ai_status" style="margin-left: 10px; font-weight: bold; color: green;">ON</span>
-        </div>
-        
-        <div>
-            <strong>Select Model: </strong>
-            <select id="model_select">
-                <option value="yolo11n.pt">Nano (Fastest, Recommended)</option>
-                <option value="yolo11s.pt">Small (Slower)</option>
-                <option value="yolo11m.pt">Medium (Very Slow)</option>
-                <option value="yolo11l.pt">Large (Slideshow Warning!)</option>
-            </select>
-            <button onclick="switchModel()">Load Model</button>
-            <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
-            <div class="warning">*Note: Downloading a new model for the first time will freeze the stream. Larger models will severely drop framerate.</div>
+    <div style="display: flex; gap: 20px; flex-wrap: wrap;">
+        <div class="controls">
+            <h3>Object Detection (YOLO)</h3>
+            <div style="margin-bottom: 15px;">
+                <strong>AI Detection: </strong>
+                <button onclick="toggleAI()">Turn ON / OFF</button>
+                <span id="ai_status" style="margin-left: 10px; font-weight: bold; color: green;">ON</span>
+            </div>
+            
+            <div>
+                <strong>Select Model: </strong>
+                <select id="model_select">
+                    <option value="yolo11n.pt">Nano (Fastest, Recommended)</option>
+                    <option value="yolo11s.pt">Small (Slower)</option>
+                    <option value="yolo11m.pt">Medium (Very Slow)</option>
+                    <option value="yolo11l.pt">Large (Slideshow!)</option>
+                </select>
+                <button onclick="switchModel()">Load Model</button>
+                <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
+            </div>
+            <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
         </div>
 
-        <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
+        <div class="controls">
+            <h3>Read Display (OCR)</h3>
+            <div>
+                <strong>Engine: </strong>
+                <select id="ocr_engine">
+                    <option value="easyocr">EasyOCR (Good for Numbers)</option>
+                    <option value="paddleocr">PaddleOCR (Fast & Lightweight)</option>
+                </select>
+                <button class="ocr-btn" onclick="readOCR()">📸 Snapshot & Read</button>
+            </div>
+            <div class="ocr-result-box">
+                <strong style="color: #555;">Result:</strong> <span id="ocr_result">Waiting...</span>
+            </div>
+            <div class="warning">*Note: First click takes 10-20 seconds to load the OCR model into RAM. Invisible center cropping is applied.</div>
+        </div>
     </div>
     <br>
-    <img src="/video_feed" width="800" style="border: 3px solid #333; border-radius: 8px;">
+    <img src="/video_feed" width="800" style="border: 3px solid #333; border-radius: 8px; max-width: 100%;">
 
     <script>
         function toggleAI() {
@@ -176,7 +199,7 @@ HTML_PAGE = """
         function switchModel() {
             const modelName = document.getElementById('model_select').value;
             const statusSpan = document.getElementById('model_status');
-            statusSpan.innerText = "Loading " + modelName + "... please wait.";
+            statusSpan.innerText = "Loading " + modelName + "...";
             
             fetch('/api/switch_model', {
                 method: 'POST',
@@ -186,9 +209,31 @@ HTML_PAGE = """
             .then(response => response.json())
             .then(data => {
                 if (data.status === "success") {
-                    statusSpan.innerText = "Successfully loaded " + data.model;
+                    statusSpan.innerText = "Loaded " + data.model;
                 } else {
                     statusSpan.innerText = "Error loading model.";
+                }
+            });
+        }
+
+        function readOCR() {
+            const engineName = document.getElementById('ocr_engine').value;
+            const resultSpan = document.getElementById('ocr_result');
+            resultSpan.innerText = "Processing center crop...";
+            resultSpan.style.color = "#007bff";
+
+            fetch('/api/read_ocr', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ engine: engineName })
+            })
+            .then(response => response.json())
+            .then(data => {
+                resultSpan.style.color = "black";
+                if (data.status === "success") {
+                    resultSpan.innerText = data.text;
+                } else {
+                    resultSpan.innerText = "Error: " + data.message;
                 }
             });
         }
@@ -216,6 +261,7 @@ CAM_HTML_PAGE = """
             border-radius: 6px; 
             font-family: Arial, sans-serif; 
             backdrop-filter: blur(4px);
+            z-index: 999;
         }
         .breadcrumbs a { color: #4da6ff; text-decoration: none; font-weight: bold; }
         .breadcrumbs a:hover { color: #99ccff; text-decoration: underline; }
@@ -242,7 +288,6 @@ def index():
 def cam_page():
     return render_template_string(CAM_HTML_PAGE)
 
-# The raw video stream is now mapped here
 @app.route('/video_feed')
 def video_feed():
     return Response(genFrames(), mimetype='multipart/x-mixed-replace; boundary=frame')
@@ -271,6 +316,77 @@ def switch_model():
     
     return jsonify({"status": "error", "message": "Invalid model name"}), 400
 
+# --- UPDATED OCR ROUTE (Invisible Cropping + Debug Image) ---
+@app.route('/api/read_ocr', methods=['POST'])
+def read_ocr():
+    global ocr_engines
+    data = request.get_json()
+    engine = data.get('engine', 'easyocr')
+
+    with output.condition:
+        frame_bytes = output.frame
+
+    if frame_bytes is None:
+        return jsonify({"status": "error", "message": "Camera warming up, try again."})
+
+    nparr = np.frombuffer(frame_bytes, np.uint8)
+    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+    # --- INVISIBLE PRE-PROCESSING ---
+    # 1. Get original image dimensions
+    h, w = img.shape[:2]
+    
+    # 2. Crop exactly the center (using 40% of the width and 20% of the height)
+    crop_w, crop_h = int(w * 0.4), int(h * 0.2)
+    x1 = int((w - crop_w) / 2)
+    y1 = int((h - crop_h) / 2)
+    cropped_img = img[y1:y1+crop_h, x1:x1+crop_w]
+
+    # 3. Convert to grayscale (makes AI focus purely on contrast/shapes, not color)
+    gray_img = cv2.cvtColor(cropped_img, cv2.COLOR_BGR2GRAY)
+
+    # 4. SAVE A DEBUG IMAGE! 
+    # Check this file on your Pi's desktop to see exactly what the AI is trying to read.
+    debug_path = "/home/pi/Desktop/ocr_debug.jpg"
+    cv2.imwrite(debug_path, gray_img)
+
+    text_result = ""
+
+    try:
+        with model_lock:
+            if engine == 'easyocr':
+                if ocr_engines['easyocr'] is None:
+                    print("First run: Loading EasyOCR into memory...")
+                    import easyocr
+                    ocr_engines['easyocr'] = easyocr.Reader(['en'], gpu=False)
+                
+                # Pass the cropped, grayscale image
+                results = ocr_engines['easyocr'].readtext(gray_img, allowlist='0123456789.C°F-')
+                text_result = " | ".join([res[1] for res in results])
+
+            elif engine == 'paddleocr':
+                if ocr_engines['paddleocr'] is None:
+                    print("First run: Loading PaddleOCR into memory...")
+                    from paddleocr import PaddleOCR
+                    # Removed use_gpu and show_log args to fix the ARM crashes
+                    ocr_engines['paddleocr'] = PaddleOCR(use_angle_cls=True, lang='en')
+                
+                # PaddleOCR expects 3 color channels, so we safely convert the grayscale back
+                gray_3c = cv2.cvtColor(gray_img, cv2.COLOR_GRAY2BGR)
+                results = ocr_engines['paddleocr'].ocr(gray_3c, cls=True)
+                
+                if results and results[0]:
+                    text_result = " | ".join([line[1][0] for line in results[0]])
+
+        if not text_result:
+            text_result = f"No text detected in center. Check the {debug_path} image!"
+
+        return jsonify({"status": "success", "text": text_result})
+
+    except Exception as e:
+        print(f"OCR Error: {e}")
+        return jsonify({"status": "error", "message": str(e)})
+
 #################################################################
 #       CAPTURE IMAGE ROUTE                                     #
 #################################################################
@@ -285,7 +401,6 @@ class CaptureImage(Resource):
         print("Capturing image...")
         global picam2
         if picam2.started:
-            print("Stopping camera stream (no viewers)...")
             picam2.stop_encoder()
             picam2.stop()
         time.sleep(1)
