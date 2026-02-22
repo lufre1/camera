@@ -136,9 +136,9 @@ class CaptureImage(Resource):
         print(f"Image saved to {final_filename}")
         stop_camera()
 
-        if is_mostly_black(final_filename):
-            os.remove(final_filename)  # Delete dark images
-            return {"status": "skipped", "reason": "mostly black image"}
+        # if is_mostly_black(final_filename):
+            # os.remove(final_filename)  # Delete dark images
+            # return {"status": "skipped", "reason": "mostly black image"}
 
         # os.rename(temp_filename, final_filename)
         # print(f"Image moved to {final_filename}")
