@@ -10,10 +10,16 @@ from flask import Flask, Response
 from flask_restful import Resource, Api
 from threading import Condition, Thread, Lock
 import numpy as np
+from ultralytics import YOLO  # <-- NEW IMPORT
 
 # Initialize Flask app
 app = Flask(__name__)
 api = Api(app)
+
+# Load the YOLO Nano model (it will auto-download the first time you run this)
+print("Loading YOLO model...")
+model = YOLO("yolo11n.pt")
+print("Model loaded.")
 
 # Shared buffer for streaming
 class StreamingOutput(io.BufferedIOBase):
@@ -28,8 +34,8 @@ class StreamingOutput(io.BufferedIOBase):
 
 # Global variables
 picam2 = Picamera2()
-viewer_count = 0  # Track the number of viewers
-lock = Lock()  # Prevent race conditions when updating viewer_count
+viewer_count = 0  
+lock = Lock()  
 output = StreamingOutput()
 
 # Detect max resolution
@@ -66,9 +72,9 @@ def genFrames():
     global viewer_count
 
     with lock:
-        viewer_count += 1  # A new user connected
+        viewer_count += 1  
         if viewer_count == 1:
-            start_camera()  # Start camera if first viewer
+            start_camera()  
 
     try:
         timeout = 2
@@ -82,16 +88,36 @@ def genFrames():
                     print(f"Warning: No frame received within {timeout} seconds")
                     continue
 
-                frame = output.frame
+                frame_bytes = output.frame
+
+            # --- YOLO INTEGRATION START ---
+            # 1. Decode the MJPEG bytes into a format OpenCV/YOLO can read
+            nparr = np.frombuffer(frame_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+            if img is not None:
+                # 2. Run inference. imgsz=320 scales it down for the CPU to handle faster.
+                # verbose=False stops it from printing to the console every single frame.
+                results = model(img, imgsz=320, verbose=False)
+                
+                # 3. Draw the bounding boxes on the frame
+                annotated_img = results[0].plot()
+
+                # 4. Encode it back to JPEG bytes to send to Flask
+                _, buffer = cv2.imencode('.jpg', annotated_img)
+                final_frame = buffer.tobytes()
+            else:
+                final_frame = frame_bytes # Fallback if image decode fails
+            # --- YOLO INTEGRATION END ---
 
             yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+                   b'Content-Type: image/jpeg\r\n\r\n' + final_frame + b'\r\n')
 
     finally:
         with lock:
-            viewer_count -= 1  # A user disconnected
+            viewer_count -= 1  
             if viewer_count == 0:
-                stop_camera()  # Stop camera if no viewers left
+                stop_camera()  
 
 # Define API route for video feed
 class VideoFeed(Resource):
@@ -100,7 +126,7 @@ class VideoFeed(Resource):
                         mimetype='multipart/x-mixed-replace; boundary=frame')
 
 #################################################################
-# 		capture image					#
+#       capture image                   #
 #################################################################
 # Ensure timelapse directory exists
 timelapse_dir = "/home/pi/Desktop/timelapse"
@@ -108,18 +134,17 @@ os.makedirs(timelapse_dir, exist_ok=True)
 
 def is_mostly_black(image_path, threshold=10, black_ratio=0.9):
     """Check if the image is mostly black"""
-    image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)  # Load in grayscale
+    image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)  
     if image is None:
-        return True  # Assume black if image failed to load
+        return True  
 
     black_pixels = np.sum(image < threshold)
     total_pixels = image.size
-    return (black_pixels / total_pixels) > black_ratio  # True if mostly black
+    return (black_pixels / total_pixels) > black_ratio  
 
 class CaptureImage(Resource):
     def get(self):
         timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-        # temp_filename = f"/tmp/temp_capture.png"
         final_filename = f"{timelapse_dir}/capture_{timestamp}.png"
 
         print("Capturing image...")
@@ -131,23 +156,14 @@ class CaptureImage(Resource):
         time.sleep(1)
         picam2.start()
         time.sleep(2)
-        # picam2.start_encoder(encoder)
         picam2.capture_file(final_filename)
         print(f"Image saved to {final_filename}")
         stop_camera()
 
-        # if is_mostly_black(final_filename):
-            # os.remove(final_filename)  # Delete dark images
-            # return {"status": "skipped", "reason": "mostly black image"}
-
-        # os.rename(temp_filename, final_filename)
-        # print(f"Image moved to {final_filename}")
         return {"status": "success", "filename": final_filename}
-
 
 api.add_resource(CaptureImage, '/capture')
 api.add_resource(VideoFeed, '/cam')
-# api.add_resource(VideoFeed, '/')
 
 # Run Flask app
 if __name__ == '__main__':
