@@ -316,7 +316,7 @@ def switch_model():
     
     return jsonify({"status": "error", "message": "Invalid model name"}), 400
 
-# --- UPDATED OCR ROUTE (Invisible Cropping + Debug Image) ---
+# --- UPDATED OCR ROUTE (Fixed Speed & PaddleOCR Crash) ---
 @app.route('/api/read_ocr', methods=['POST'])
 def read_ocr():
     global ocr_engines
@@ -333,20 +333,25 @@ def read_ocr():
     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
     # --- INVISIBLE PRE-PROCESSING ---
-    # 1. Get original image dimensions
     h, w = img.shape[:2]
     
-    # 2. Crop exactly the center (using 40% of the width and 20% of the height)
+    # 1. Crop exactly the center (using 40% of the width and 20% of the height)
     crop_w, crop_h = int(w * 0.4), int(h * 0.2)
     x1 = int((w - crop_w) / 2)
     y1 = int((h - crop_h) / 2)
     cropped_img = img[y1:y1+crop_h, x1:x1+crop_w]
 
-    # 3. Convert to grayscale (makes AI focus purely on contrast/shapes, not color)
-    gray_img = cv2.cvtColor(cropped_img, cv2.COLOR_BGR2GRAY)
+    # 2. DOWNSIZE THE CROP (This fixes the EasyOCR freeze!)
+    # Shrinking it to 400 pixels wide drastically reduces the math the CPU has to do.
+    scale_percent = 400.0 / float(crop_w)
+    new_w = int(crop_w * scale_percent)
+    new_h = int(crop_h * scale_percent)
+    small_img = cv2.resize(cropped_img, (new_w, new_h))
 
-    # 4. SAVE A DEBUG IMAGE! 
-    # Check this file on your Pi's desktop to see exactly what the AI is trying to read.
+    # 3. Convert to grayscale 
+    gray_img = cv2.cvtColor(small_img, cv2.COLOR_BGR2GRAY)
+
+    # 4. Save debug image to desktop
     debug_path = "/home/pi/Desktop/ocr_debug.jpg"
     cv2.imwrite(debug_path, gray_img)
 
@@ -360,7 +365,7 @@ def read_ocr():
                     import easyocr
                     ocr_engines['easyocr'] = easyocr.Reader(['en'], gpu=False)
                 
-                # Pass the cropped, grayscale image
+                # Run OCR on the tiny grayscale image
                 results = ocr_engines['easyocr'].readtext(gray_img, allowlist='0123456789.C°F-')
                 text_result = " | ".join([res[1] for res in results])
 
@@ -368,18 +373,19 @@ def read_ocr():
                 if ocr_engines['paddleocr'] is None:
                     print("First run: Loading PaddleOCR into memory...")
                     from paddleocr import PaddleOCR
-                    # Removed use_gpu and show_log args to fix the ARM crashes
                     ocr_engines['paddleocr'] = PaddleOCR(use_angle_cls=True, lang='en')
                 
-                # PaddleOCR expects 3 color channels, so we safely convert the grayscale back
+                # Convert back to 3-channel for Paddle, but keep it small!
                 gray_3c = cv2.cvtColor(gray_img, cv2.COLOR_GRAY2BGR)
-                results = ocr_engines['paddleocr'].ocr(gray_3c, cls=True)
+                
+                # FIX: Removed the buggy 'cls=True' argument
+                results = ocr_engines['paddleocr'].ocr(gray_3c)
                 
                 if results and results[0]:
                     text_result = " | ".join([line[1][0] for line in results[0]])
 
         if not text_result:
-            text_result = f"No text detected in center. Check the {debug_path} image!"
+            text_result = f"No text detected. Check {debug_path}!"
 
         return jsonify({"status": "success", "text": text_result})
 
