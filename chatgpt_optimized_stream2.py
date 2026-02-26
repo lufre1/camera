@@ -352,7 +352,7 @@ def read_ocr():
     gray_img = cv2.cvtColor(small_img, cv2.COLOR_BGR2GRAY)
 
     # 4. Save debug image to desktop
-    debug_path = "/home/pi/Desktop/ocr_debug.jpg"
+    debug_path = "/mnt/nasdrive/ocr_debug.jpg"
     cv2.imwrite(debug_path, gray_img)
 
     text_result = ""
