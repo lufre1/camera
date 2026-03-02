@@ -467,7 +467,7 @@ def ask_vision():
             # "system": "You are a robotic vision module. Provide extremely short, direct answers. Never use conversational filler like 'The image shows', 'I can see', or 'This is a'. Output only the core facts. Maximum length: 30 words.",
             "images": [img_base64],
             "stream": False,
-            "format": "json",
+            # "format": "json",
             "options": {
                 "num_ctx": 2048,
                 "temperature": 0.0,       
