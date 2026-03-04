@@ -46,18 +46,19 @@ server {
 #	}
 
 	# added by luca
-	# Dynamically forward any other endpoint
-    	location / {
-        	rewrite ^/(.*)$ /$1 break;
-        	proxy_pass http://127.0.0.1:5000$request_uri;
-        	proxy_set_header Host $host;
-        	proxy_set_header X-Real-IP $remote_addr;
-    	}
-    	location /cam {
-        	proxy_pass http://127.0.0.1:5000/cam;
-        	proxy_set_header Host $host;
-        	proxy_set_header X-Real-IP $remote_addr;
-    	}
+	location / {
+#               rewrite ^/(.*)$ /$1 break;
+			proxy_pass http://127.0.0.1:5000$request_uri;
+			proxy_set_header Host $host;
+			proxy_set_header X-Real-IP $remote_addr;
+			proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+	}
+	location /video_feed {
+			proxy_pass http://127.0.0.1:5000/video_feed;
+			proxy_buffering off;
+			proxy_set_header Host $host;
+			proxy_set_header X-Real-IP $remote_addr;
+	}
 
         # added by luca
         # Allow large request sizes if needed
