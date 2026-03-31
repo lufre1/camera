@@ -13,12 +13,14 @@ After=multi-user.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/Desktop  # Replace with the directory containing your script
-ExecStart=/usr/bin/python3 /home/pi/Desktop/stream_working.py &
+User=root
+WorkingDirectory=/home/pi/Desktop/camera
+ExecStart=/home/pi/cam/bin/python /home/pi/Desktop/camera/optimized_stream.py &
+ExecStartPre=/bin/sleep 10
+Restart=always
 
 [Install]
-WantedBy=multi-user.target[Unit]
+WantedBy=multi-user.target
 ```
 
 - sudo systemctl daemon-reload
