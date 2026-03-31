@@ -22,7 +22,18 @@ This repository contains the configuration and setup scripts needed to turn a Ra
 ---
 
 ## Install Script (NOT TESTED!)
+How to use it:
 
+    Make the script executable: Before you can run it, you need to grant execution permissions. Navigate to your downloaded repository and run:
+    Bash
+```
+    chmod +x install.sh
+```
+    Run the script with sudo: Because it creates a systemd service, it requires root access.
+    Bash
+```
+    sudo ./install.sh
+```
 
 ## 🛠️ Step-by-Step Setup Guide
 
@@ -61,7 +72,7 @@ To ensure the camera stream starts automatically when the Raspberry Pi boots, cr
    Type=simple
    User=root
    WorkingDirectory=/home/pi/Desktop/camera
-   ExecStart=/home/pi/cam/bin/python /home/pi/Desktop/camera/optimized_stream.py &
+   ExecStart=/home/pi/cam/bin/python /home/pi/Desktop/camera/optimized_stream.py
    ExecStartPre=/bin/sleep 10
    Restart=always
 

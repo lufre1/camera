@@ -15,7 +15,7 @@ After=multi-user.target
 Type=simple
 User=root
 WorkingDirectory=/home/pi/Desktop/camera
-ExecStart=/home/pi/cam/bin/python /home/pi/Desktop/camera/optimized_stream.py &
+ExecStart=/home/pi/cam/bin/python /home/pi/Desktop/camera/optimized_stream.py
 ExecStartPre=/bin/sleep 10
 Restart=always
 
