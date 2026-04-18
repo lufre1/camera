@@ -1,29 +1,129 @@
 #!/bin/bash
 
-# 1. Check for sudo privileges (required to write to /etc/systemd/system/)
+# 1. Check for sudo privileges
 if [ "$EUID" -ne 0 ]; then
   echo "❌ Please run this script with sudo: sudo ./install.sh"
   exit 1
 fi
 
+# Detect the actual user who invoked sudo (so root doesn't own the virtual environment)
+REAL_USER=${SUDO_USER:-$(whoami)}
+
 # 2. Get the current working directory dynamically
-# This assumes you are running the script from inside the downloaded repository
 REPO_DIR=$(pwd)
 VENV_DIR="$REPO_DIR/cam"
 PYTHON_BIN="$VENV_DIR/bin/python"
-SCRIPT_PATH="$REPO_DIR/optimized_stream.py"
+SCRIPT_PATH="$REPO_DIR/stream_fullhd.py" # Updated to your current script name
 SERVICE_FILE="/etc/systemd/system/python_camera_stream.service"
+NGINX_CONF="/etc/nginx/sites-available/default"
 
 echo "📂 Detected repository path: $REPO_DIR"
+echo "👤 Setting up environment for user: $REAL_USER"
+echo "=========================================="
 
-# 3. Verify the main python script exists in this directory
+# ---------------------------------------------------------
+# ENVIRONMENT SETUP (System Packages, VENV, NGINX)
+# ---------------------------------------------------------
+
+echo "📦 [1/5] Installing system hardware libraries and NGINX..."
+apt-get update
+apt-get install -y python3-picamera2 python3-dev libcap-dev nginx
+
+echo "🧹 [2/5] Cleaning up old environments..."
+if [ -d "$VENV_DIR" ]; then
+    rm -rf "$VENV_DIR"
+    echo "Old 'cam' directory removed."
+fi
+
+echo "🐍 [3/5] Creating new virtual environment (inheriting system packages)..."
+sudo -u "$REAL_USER" python3 -m venv --system-site-packages "$VENV_DIR"
+
+echo "🌐 [4/5] Installing Python web and AI libraries (Bypassing RAM limits)..."
+
+# Upgrade pip first
+sudo -u "$REAL_USER" "$PYTHON_BIN" -m pip install --upgrade pip
+
+# Create a physical temporary folder to prevent the Pi 3B+ from running out of RAM during the PyTorch download
+PHYSICAL_TMP="$REPO_DIR/physical_tmp"
+sudo -u "$REAL_USER" mkdir -p "$PHYSICAL_TMP"
+
+# Install everything using the physical SD card for temp storage and disabling cache
+sudo -u "$REAL_USER" env TMPDIR="$PHYSICAL_TMP" "$PYTHON_BIN" -m pip install --no-cache-dir flask flask_restful opencv-python-headless 
+# ultralytics
+# include this for yolo
+
+# Clean up the temporary folder
+sudo -u "$REAL_USER" rm -rf "$PHYSICAL_TMP"
+
+# ---------------------------------------------------------
+# NGINX REVERSE PROXY SETUP
+# ---------------------------------------------------------
+
+echo "🛡️ [5/5] Configuring NGINX Reverse Proxy..."
+
+# Backup original NGINX config just in case
+if [ ! -f "${NGINX_CONF}.backup" ]; then
+    cp "$NGINX_CONF" "${NGINX_CONF}.backup"
+    echo "Created backup of default NGINX config."
+fi
+
+# Write the new NGINX configuration
+cat <<EOF > "$NGINX_CONF"
+server {
+        listen 80 default_server;
+        listen [::]:80 default_server;
+        listen 8080;
+        
+        server_name _;
+
+        root /var/www/html;
+        index index.html index.htm index.nginx-debian.html;
+
+        # Forward standard web traffic to Flask
+        location / {
+                proxy_pass http://127.0.0.1:5000;
+                proxy_set_header Host \$host;
+                proxy_set_header X-Real-IP \$remote_addr;
+                proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        }
+
+        # Forward video feed (with buffering disabled for live stream)
+        location /video_feed {
+                proxy_pass http://127.0.0.1:5000/video_feed;
+                proxy_buffering off;
+                proxy_set_header Host \$host;
+                proxy_set_header X-Real-IP \$remote_addr;
+        }
+
+        # Allow large request sizes if needed
+        client_max_body_size 100M;
+}
+EOF
+
+# Test NGINX configuration
+nginx -t
+if [ $? -ne 0 ]; then
+    echo "❌ NGINX configuration failed! Please check the output above."
+    exit 1
+fi
+
+echo "🔄 Restarting NGINX..."
+systemctl restart nginx
+
+echo "=========================================="
+
+# ---------------------------------------------------------
+# SYSTEMD SERVICE SETUP
+# ---------------------------------------------------------
+
+# Verify the main python script exists in this directory
 if [ ! -f "$SCRIPT_PATH" ]; then
-    echo "❌ Error: optimized_stream.py not found in $REPO_DIR."
+    echo "❌ Error: $SCRIPT_PATH not found."
     echo "Please ensure you run this script from the root of the cloned repository."
     exit 1
 fi
 
-# 4. Create the systemd service file with dynamic paths
+# Create the systemd service file with dynamic paths
 echo "⚙️ Creating systemd service file..."
 
 cat <<EOF > "$SERVICE_FILE"
@@ -35,8 +135,6 @@ After=multi-user.target
 Type=simple
 User=root
 WorkingDirectory=$REPO_DIR
-# Note: Removed the trailing '&' from your original file. 
-# Systemd Type=simple handles backgrounding automatically; an '&' can cause systemd to think the service crashed.
 ExecStart=$PYTHON_BIN $SCRIPT_PATH
 ExecStartPre=/bin/sleep 10
 Restart=always
@@ -45,10 +143,10 @@ Restart=always
 WantedBy=multi-user.target
 EOF
 
-# 5. Set correct permissions for the service file
+# Set correct permissions for the service file
 chmod 644 "$SERVICE_FILE"
 
-# 6. Reload systemd, enable, and start the service
+# Reload systemd, enable, and start the service
 echo "🔄 Reloading systemd daemon..."
 systemctl daemon-reload
 
@@ -57,4 +155,4 @@ systemctl enable python_camera_stream.service
 systemctl restart python_camera_stream.service
 
 echo "✅ Installation complete!"
-echo "Check the status of your stream anytime with: sudo systemctl status python_camera_stream.service"
+echo "🎥 You can now view your stream by typing your Pi's IP address into your browser."
