@@ -48,14 +48,14 @@ encoder.output = FileOutput(output)
 def start_camera():
     global picam2
     if not picam2.started:
-        print("Starting camera stream...")
+        print("▶️ Starting camera stream (First viewer connected)...", flush=True)
         picam2.start_encoder(encoder)
         picam2.start()
 
 def stop_camera():
     global picam2
     if picam2.started:
-        print("Stopping camera stream (no viewers)...")
+        print("⏹️ Stopping camera stream (0 viewers remaining)...", flush=True)
         picam2.stop_encoder()
         picam2.stop()
 
@@ -64,9 +64,10 @@ def genFrames():
     global viewer_count
 
     with lock:
-        viewer_count += 1  
+        viewer_count += 1
+        print(f"[+] Client connected. Total viewers: {viewer_count}", flush=True)
         if viewer_count == 1:
-            start_camera()  
+            start_camera()
 
     try:
         timeout = 2
@@ -76,20 +77,26 @@ def genFrames():
                 output.condition.wait(timeout)
                 elapsed_time = time.time() - start_time
 
-                if elapsed_time > timeout:
-                    continue
+            if elapsed_time > timeout:
+                continue
 
-                frame_bytes = output.frame
+            frame_bytes = output.frame
 
-            # Stream raw MJPEG directly (No AI overhead)
+            # Stream raw MJPEG directly
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-
+                   
+    except GeneratorExit:
+        # This catches the exact moment the browser tab is closed
+        print("[-] Browser closed connection cleanly.", flush=True)
+    except Exception as e:
+        print(f"[!] Client connection error: {e}", flush=True)
     finally:
         with lock:
-            viewer_count -= 1  
+            viewer_count -= 1
+            print(f"[-] Client disconnected. Total viewers: {viewer_count}", flush=True)
             if viewer_count == 0:
-                stop_camera()  
+                stop_camera()
 
 # --- MAIN DASHBOARD HTML ---
 HTML_PAGE = """
@@ -177,7 +184,7 @@ CAM_HTML_PAGE = """
         <div class="breadcrumbs">
             <a href="/">🏠 Dashboard</a> <span>/ Live Cam</span>
         </div>
-        <img src="/video_feed" alt="Live Stream">
+        <img src="/video_feed?{{ t }}" alt="Live Stream">
     </div>
 </body>
 </html>
@@ -186,11 +193,11 @@ CAM_HTML_PAGE = """
 # --- FLASK ROUTES ---
 @app.route('/')
 def index():
-    return render_template_string(HTML_PAGE)
+    return render_template_string(HTML_PAGE, t=time.time())
 
 @app.route('/cam')
 def cam_page():
-    return render_template_string(CAM_HTML_PAGE)
+    return render_template_string(CAM_HTML_PAGE, t=time.time())
 
 @app.route('/video_feed')
 def video_feed():
@@ -230,4 +237,4 @@ api.add_resource(CaptureImage, '/capture')
 
 if __name__ == '__main__':
     # Run securely on the local network
-    app.run(debug=False, host='0.0.0.0', port=5000)
+    app.run(host='0.0.0.0', port=5000, threaded=True)

@@ -25,30 +25,30 @@ echo "=========================================="
 # ENVIRONMENT SETUP (System Packages, VENV, NGINX)
 # ---------------------------------------------------------
 
-echo "📦 [1/5] Installing system hardware libraries and NGINX..."
+echo "📦 [1/6] Installing system hardware libraries and NGINX..."
 apt-get update
 apt-get install -y python3-picamera2 python3-dev libcap-dev nginx
 
-echo "🧹 [2/5] Cleaning up old environments..."
+echo "🧹 [2/6] Cleaning up old environments..."
 if [ -d "$VENV_DIR" ]; then
     rm -rf "$VENV_DIR"
     echo "Old 'cam' directory removed."
 fi
 
-echo "🐍 [3/5] Creating new virtual environment (inheriting system packages)..."
+echo "🐍 [3/6] Creating new virtual environment (inheriting system packages)..."
 sudo -u "$REAL_USER" python3 -m venv --system-site-packages "$VENV_DIR"
 
-echo "🌐 [4/5] Installing Python web and AI libraries (Bypassing RAM limits)..."
+echo "🌐 [4/6] Installing Python web and AI libraries (Bypassing RAM limits)..."
 
 # Upgrade pip first
 sudo -u "$REAL_USER" "$PYTHON_BIN" -m pip install --upgrade pip
 
-# Create a physical temporary folder to prevent the Pi 3B+ from running out of RAM during the PyTorch download
+# Create a physical temporary folder to prevent the Pi 3B+ from running out of RAM
 PHYSICAL_TMP="$REPO_DIR/physical_tmp"
 sudo -u "$REAL_USER" mkdir -p "$PHYSICAL_TMP"
 
 # Install everything using the physical SD card for temp storage and disabling cache
-sudo -u "$REAL_USER" env TMPDIR="$PHYSICAL_TMP" "$PYTHON_BIN" -m pip install --no-cache-dir flask flask_restful opencv-python-headless 
+sudo -u "$REAL_USER" env TMPDIR="$PHYSICAL_TMP" "$PYTHON_BIN" -m pip install --no-cache-dir flask flask_restful opencv-python-headless
 # ultralytics
 # include this for yolo
 
@@ -59,7 +59,7 @@ sudo -u "$REAL_USER" rm -rf "$PHYSICAL_TMP"
 # NGINX REVERSE PROXY SETUP
 # ---------------------------------------------------------
 
-echo "🛡️ [5/5] Configuring NGINX Reverse Proxy..."
+echo "🛡️ [5/6] Configuring NGINX Reverse Proxy..."
 
 # Backup original NGINX config just in case
 if [ ! -f "${NGINX_CONF}.backup" ]; then
@@ -73,7 +73,7 @@ server {
         listen 80 default_server;
         listen [::]:80 default_server;
         listen 8080;
-        
+
         server_name _;
 
         root /var/www/html;
@@ -109,6 +109,39 @@ fi
 
 echo "🔄 Restarting NGINX..."
 systemctl restart nginx
+
+echo "=========================================="
+
+# ---------------------------------------------------------
+# HARDWARE WATCHDOG SETUP
+# ---------------------------------------------------------
+
+echo "🐕 [6/6] Configuring Hardware Watchdog..."
+
+# 1. Enable watchdog chip in boot config (handles new and old Pi OS paths)
+BOOT_CONF="/boot/firmware/config.txt"
+if [ ! -f "$BOOT_CONF" ]; then
+    BOOT_CONF="/boot/config.txt"
+fi
+
+if ! grep -q "^dtparam=watchdog=on" "$BOOT_CONF"; then
+    echo "dtparam=watchdog=on" >> "$BOOT_CONF"
+    echo "✅ Enabled hardware watchdog in $BOOT_CONF"
+else
+    echo "✅ Hardware watchdog already enabled in $BOOT_CONF"
+fi
+
+# 2. Configure systemd override for the 14-second limit
+mkdir -p /etc/systemd/system.conf.d
+cat <<EOF > /etc/systemd/system.conf.d/watchdog.conf
+[Manager]
+RuntimeWatchdogSec=14s
+RebootWatchdogSec=2min
+EOF
+
+# Reload systemd to apply the watchdog settings
+systemctl daemon-reexec
+echo "✅ Applied systemd watchdog configuration (14s/2min)."
 
 echo "=========================================="
 
@@ -156,3 +189,4 @@ systemctl restart python_camera_stream.service
 
 echo "✅ Installation complete!"
 echo "🎥 You can now view your stream by typing your Pi's IP address into your browser."
+echo "⚠️  NOTE: A reboot is required for the hardware watchdog to fully activate for the first time. (sudo reboot)"
