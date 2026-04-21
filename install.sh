@@ -25,20 +25,20 @@ echo "=========================================="
 # ENVIRONMENT SETUP (System Packages, VENV, NGINX)
 # ---------------------------------------------------------
 
-echo "📦 [1/6] Installing system hardware libraries and NGINX..."
+echo "📦 [1/7] Installing system hardware libraries and NGINX..."
 apt-get update
 apt-get install -y python3-picamera2 python3-dev libcap-dev nginx
 
-echo "🧹 [2/6] Cleaning up old environments..."
+echo "🧹 [2/7] Cleaning up old environments..."
 if [ -d "$VENV_DIR" ]; then
     rm -rf "$VENV_DIR"
     echo "Old 'cam' directory removed."
 fi
 
-echo "🐍 [3/6] Creating new virtual environment (inheriting system packages)..."
+echo "🐍 [3/7] Creating new virtual environment (inheriting system packages)..."
 sudo -u "$REAL_USER" python3 -m venv --system-site-packages "$VENV_DIR"
 
-echo "🌐 [4/6] Installing Python web and AI libraries (Bypassing RAM limits)..."
+echo "🌐 [4/7] Installing Python web libraries (Bypassing RAM limits)..."
 
 # Upgrade pip first
 sudo -u "$REAL_USER" "$PYTHON_BIN" -m pip install --upgrade pip
@@ -49,8 +49,6 @@ sudo -u "$REAL_USER" mkdir -p "$PHYSICAL_TMP"
 
 # Install everything using the physical SD card for temp storage and disabling cache
 sudo -u "$REAL_USER" env TMPDIR="$PHYSICAL_TMP" "$PYTHON_BIN" -m pip install --no-cache-dir flask flask_restful opencv-python-headless
-# ultralytics
-# include this for yolo
 
 # Clean up the temporary folder
 sudo -u "$REAL_USER" rm -rf "$PHYSICAL_TMP"
@@ -59,7 +57,7 @@ sudo -u "$REAL_USER" rm -rf "$PHYSICAL_TMP"
 # NGINX REVERSE PROXY SETUP
 # ---------------------------------------------------------
 
-echo "🛡️ [5/6] Configuring NGINX Reverse Proxy..."
+echo "🛡️ [5/7] Configuring NGINX Reverse Proxy..."
 
 # Backup original NGINX config just in case
 if [ ! -f "${NGINX_CONF}.backup" ]; then
@@ -110,13 +108,11 @@ fi
 echo "🔄 Restarting NGINX..."
 systemctl restart nginx
 
-echo "=========================================="
-
 # ---------------------------------------------------------
 # HARDWARE WATCHDOG SETUP
 # ---------------------------------------------------------
 
-echo "🐕 [6/6] Configuring Hardware Watchdog..."
+echo "🐕 [6/7] Configuring Hardware Watchdog..."
 
 # 1. Enable watchdog chip in boot config (handles new and old Pi OS paths)
 BOOT_CONF="/boot/firmware/config.txt"
@@ -143,6 +139,37 @@ EOF
 systemctl daemon-reexec
 echo "✅ Applied systemd watchdog configuration (14s/2min)."
 
+# ---------------------------------------------------------
+# WI-FI KEEP-ALIVE SETUP
+# ---------------------------------------------------------
+
+echo "📡 [7/7] Configuring Wi-Fi Keep-Alive Auto-Reconnect..."
+
+KEEPALIVE_SCRIPT="/usr/local/bin/wifi-keepalive.sh"
+CRON_FILE="/etc/cron.d/wifi-keepalive"
+
+# Create the bash script
+cat <<'EOF' > "$KEEPALIVE_SCRIPT"
+#!/bin/bash
+# Target your Fritz!Box router
+ROUTER_IP="192.168.178.1"
+
+# Ping the router twice. If it fails, restart the network.
+if ! ping -c 2 $ROUTER_IP > /dev/null 2>&1; then
+    echo "$(date): Wi-Fi connection lost. Restarting NetworkManager..." >> /var/log/wifi-keepalive.log
+    systemctl restart NetworkManager
+    sleep 10
+fi
+EOF
+
+# Make it executable
+chmod +x "$KEEPALIVE_SCRIPT"
+
+# Add it to system-wide cron to run every single minute as root
+echo "* * * * * root $KEEPALIVE_SCRIPT" > "$CRON_FILE"
+chmod 644 "$CRON_FILE"
+
+echo "✅ Wi-Fi Keep-Alive installed. Pi will self-rescue if the mesh network drops it."
 echo "=========================================="
 
 # ---------------------------------------------------------
@@ -162,7 +189,7 @@ echo "⚙️ Creating systemd service file..."
 cat <<EOF > "$SERVICE_FILE"
 [Unit]
 Description=My Python Script Service
-After=multi-user.target
+After=multi-user.target network.target
 
 [Service]
 Type=simple
