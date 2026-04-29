@@ -442,14 +442,55 @@ os.makedirs(timelapse_dir, exist_ok=True)
 class CaptureImage(Resource):
     def get(self):
         timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-        final_filename = f"{timelapse_dir}/capture_{timestamp}.jpg"
-        with output.condition:
-            frame_bytes = output.frame
-        if frame_bytes:
-            with open(final_filename, 'wb') as f:
-                f.write(frame_bytes)
-            return {"status": "success", "filename": final_filename}
-        return {"status": "error", "message": "Camera not streaming."}, 400
+        final_filename = f"{timelapse_dir}/capture_{timestamp}.jpg" # .jpg is faster and smaller than .png for timelapse
+
+        print("Capturing image...")
+        global picam2
+        if picam2.started:
+            picam2.stop_encoder()
+            picam2.stop()
+        time.sleep(1)
+        picam2.start()
+        time.sleep(2) # Let the sensor warm up and adjust auto-exposure
+        
+        try:
+            # 1. Capture directly into RAM as a NumPy array
+            image_array = picam2.capture_array()
+            
+            # 2. Calculate average brightness (0 is pitch black, 255 is pure white)
+            brightness = np.mean(image_array)
+            print(f"Image brightness score: {brightness:.2f}")
+            
+            # 3. Define the cutoff for "Mostly Black"
+            # Adjust this! Sensor noise usually sits around 1.0 to 5.0 in pure darkness.
+            BLACK_THRESHOLD = 8.0 
+            
+            if brightness < BLACK_THRESHOLD:
+                print(f"⏭️ Image is too dark (Score: {brightness:.2f}). Skipping save.")
+                stop_camera()
+                return {
+                    "status": "skipped", 
+                    "message": "Image was mostly black", 
+                    "brightness": round(brightness, 2)
+                }
+
+            # 4. If it's bright enough, convert RGB to BGR (for OpenCV) and save
+            image_bgr = cv2.cvtColor(image_array, cv2.COLOR_RGB2BGR)
+            cv2.imwrite(final_filename, image_bgr)
+            
+            print(f"✅ Image saved to {final_filename}")
+            stop_camera()
+
+            return {
+                "status": "success", 
+                "filename": final_filename, 
+                "brightness": round(brightness, 2)
+            }
+
+        except Exception as e:
+            print(f"Error capturing image: {e}")
+            stop_camera()
+            return {"status": "error", "message": str(e)}
 api.add_resource(CaptureImage, '/capture')
 
 if __name__ == '__main__':
