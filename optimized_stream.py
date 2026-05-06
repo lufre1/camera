@@ -538,7 +538,7 @@ class CaptureImage(Resource):
             print(f"Image brightness score: {brightness:.2f}")
             
             # 4. The New Threshold (Adjusted for Camera 3 Noise)
-            BLACK_THRESHOLD = 15.0 
+            BLACK_THRESHOLD = 100.0 
             
             if brightness < BLACK_THRESHOLD:
                 print(f"⏭️ Image is too dark (Score: {brightness:.2f}). Skipping save.")
