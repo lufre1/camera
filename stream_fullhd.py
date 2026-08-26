@@ -1,6 +1,8 @@
 import io
 import time
 import os
+import cv2
+import numpy as np
 from threading import Condition, Lock
 from flask import Flask, Response, render_template_string, request
 from flask_restful import Resource, Api
