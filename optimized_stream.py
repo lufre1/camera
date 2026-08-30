@@ -12,6 +12,8 @@ from flask import Flask, Response, render_template_string, jsonify, request
 from flask_restful import Resource, Api
 from threading import Condition, Lock
 import threading
+import socket
+import struct
 import numpy as np
 from ultralytics import YOLO
 import gc
@@ -80,13 +82,32 @@ def stop_camera():
         picam2.stop()
 
 # Generate frames for streaming
-def genFrames():
+def genFrames(sock=None):
     global viewer_count, ai_enabled, model
 
     with lock:
         viewer_count += 1  
         if viewer_count == 1:
             start_camera()  
+
+    # --- Liveness / anti-zombie bookkeeping (NEW) ---
+    last_frame_time = time.time()
+    MAX_CONN_AGE = 600          # force-close viewers older than this (browsers auto-reconnect)
+    IDLE_FRAME_TIMEOUT = 20    # give up if no frames arrive for this long
+
+    def _force_close():
+        try:
+            print("Force-closing stale viewer connection (max age reached)", flush=True)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            sock.close()
+        except Exception:
+            pass
+
+    watchdog = None
+    if sock is not None:
+        watchdog = threading.Timer(MAX_CONN_AGE, _force_close)
+        watchdog.daemon = True
+        watchdog.start()
 
     try:
         timeout = 2
@@ -97,9 +118,14 @@ def genFrames():
                 elapsed_time = time.time() - start_time
 
                 if elapsed_time > timeout:
+                    # No frame arrived. If nothing has arrived for a long time, the
+                    # camera is dead or stopped: release this slot instead of spinning forever.
+                    if time.time() - last_frame_time > IDLE_FRAME_TIMEOUT:
+                        break
                     continue
 
                 frame_bytes = output.frame
+                last_frame_time = time.time()
 
             # --- AI INFERENCE LOGIC ---
             if ai_enabled:
@@ -122,6 +148,8 @@ def genFrames():
                    b'Content-Type: image/jpeg\r\n\r\n' + final_frame + b'\r\n')
 
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         with lock:
             viewer_count -= 1  
             if viewer_count == 0:
@@ -341,7 +369,8 @@ def cam_page():
 
 @app.route('/video_feed')
 def video_feed():
-    return Response(genFrames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    sock = request.environ.get('werkzeug.socket')
+    return Response(genFrames(sock), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 @app.route('/api/toggle_ai', methods=['POST'])
 def toggle_ai():
