@@ -1,1 +1,49 @@
 __pycache__/
+.env
+.env.*
+yolo*
+# local Kaggle push scratch (contains injected secrets) - never commit
+notebooks/shrimp/push/
+notebooks/shrimp/push_v2/
+
+# Model weights
+*.pt
+models/
+models_2025_05_02/
+models_2025_05_03/
+shrimp_weights_v1/
+kaggle_output/
+
+# Captured frames & validation images
+live_frame_*.jpg
+live_capture.jpg
+validation_*.jpg
+
+# Dataset images (labels are committed, images are regenerable)
+shrimp_dataset/raw/
+shrimp_dataset/eval/images/
+shrimp_dataset/review/
+shrimp_in_domain/
+preprocessed_images/
+
+# Generated / scratch outputs
+merged/
+compare_out/
+
+# Logs & diagnostics
+fetch.log
+logs/
+results.csv
+shrimp-yolo-finetune-v2.log
+auto_deploy_diag.txt
+
+# Backup files
+*.bak-orig
+*.bak-*
+
+# Root copy of the training script contains a hardcoded ROBOFLOW_API_KEY
+# (the clean, key-free copy lives in notebooks/shrimp/). Never commit it.
+shrimp-yolo-finetune-v2.py
+
+# Empty scratch file
+GEMINI.md

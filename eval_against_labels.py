@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Evaluate a shrimp model against hand-labeled ground truth (held-out eval set).
+
+Runs the same tiled pipeline as the live stream (shrimp_tiled.detect_tiled)
+over every image in --images, matches detections to GT boxes with IoU >= 0.5
+(greedy, one-to-one), and reports per-image TP/FP/FN plus aggregate
+precision/recall/F1.
+
+Usage:
+    python eval_against_labels.py --model best.pt
+    python eval_against_labels.py --model shrimp_red_n.pt \
+        --images shrimp_dataset/eval/images --labels shrimp_dataset/eval/labels
+"""
+import argparse
+import glob
+import os
+
+import cv2
+from ultralytics import YOLO
+import shrimp_tiled
+
+MATCH_IOU = 0.5
+
+
+def load_gt(label_path, W, H, roi=None):
+    """YOLO label file (class cx cy w h, normalized) -> list of pixel boxes.
+
+    If roi=(l, t, r, b) fractions of the frame is given, boxes whose CENTER
+    falls outside the ROI are excluded. The live tiler (shrimp_tiled) only
+    ever sees the ROI, so a box centered above it is structurally undetectable
+    and counting it as a false negative would unfairly deflate recall.
+    """
+    boxes = []
+    if not os.path.exists(label_path):
+        return boxes
+    if roi is not None:
+        l, t, r, b = roi
+        rx0, ry0 = l * W, t * H
+        rx1, ry1 = r * W, b * H
+    with open(label_path) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            _, cx, cy, w, h = (float(v) for v in parts[:5])
+            if roi is not None:
+                px, py = cx * W, cy * H
+                if not (rx0 <= px < rx1 and ry0 <= py < ry1):
+                    continue
+            boxes.append(((cx - w / 2) * W, (cy - h / 2) * H,
+                          (cx + w / 2) * W, (cy + h / 2) * H))
+    return boxes
+
+
+def match(dets, gts):
+    """Greedy one-to-one matching by IoU >= MATCH_IOU. Returns (tp, fp, fn)."""
+    det_boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
+    pairs = []
+    for di, db in enumerate(det_boxes):
+        for gi, gb in enumerate(gts):
+            iou = shrimp_tiled._iou(db, gb)
+            if iou >= MATCH_IOU:
+                pairs.append((iou, di, gi))
+    pairs.sort(reverse=True)
+    used_d, used_g = set(), set()
+    tp = 0
+    for iou, di, gi in pairs:
+        if di in used_d or gi in used_g:
+            continue
+        used_d.add(di)
+        used_g.add(gi)
+        tp += 1
+    return tp, len(dets) - tp, len(gts) - tp
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--model", default="shrimp_red_n.pt")
+    ap.add_argument("--images", default="shrimp_dataset/eval/images")
+    ap.add_argument("--labels", default="shrimp_dataset/eval/labels")
+    ap.add_argument("--roi", type=float, nargs=4,
+                    metavar=("L", "T", "R", "B"), default=None,
+                    help="override ROI as fractions of frame (left top right bottom)")
+    args = ap.parse_args()
+
+    if args.roi is not None:
+        l, t, r, b = args.roi
+        shrimp_tiled.ROI_TL = (l, t)
+        shrimp_tiled.ROI_BR = (r, b)
+
+    # The live tiler only ever sees the ROI, so GT boxes centered outside it
+    # are structurally undetectable and are excluded from the FN count.
+    roi = (shrimp_tiled.ROI_TL[0], shrimp_tiled.ROI_TL[1],
+           shrimp_tiled.ROI_BR[0], shrimp_tiled.ROI_BR[1])
+
+    model = YOLO(args.model)
+    files = sorted(glob.glob(os.path.join(args.images, "*.jpg"))
+                   + glob.glob(os.path.join(args.images, "*.png"))
+                   + glob.glob(os.path.join(args.images, "*.jpeg")))
+    if not files:
+        print(f"no images found in {args.images}")
+        return 1
+
+    tot_tp = tot_fp = tot_fn = tot_excl = 0
+    for p in files:
+        img = cv2.imread(p)
+        if img is None:
+            print(f"cannot read {p}")
+            continue
+        H, W = img.shape[:2]
+        stem = os.path.splitext(os.path.basename(p))[0]
+        dets = shrimp_tiled.detect_tiled(model, img)
+        all_gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H)
+        gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H, roi=roi)
+        tot_excl += len(all_gts) - len(gts)
+        tp, fp, fn = match(dets, gts)
+        tot_tp += tp
+        tot_fp += fp
+        tot_fn += fn
+        print(f"{stem}: {len(dets)} det, {len(gts)} gt, TP={tp} FP={fp} FN={fn}")
+
+    prec = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) else float("nan")
+    rec = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) else float("nan")
+    f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else float("nan")
+    print("\n=== SUMMARY ===")
+    print(f"images: {len(files)}   TP={tot_tp} FP={tot_fp} FN={tot_fn}"
+          f"  (GT excluded outside ROI: {tot_excl})")
+    print(f"precision={prec:.3f}  recall={rec:.3f}  F1={f1:.3f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,13 +3,14 @@ from picamera2 import Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 import io
+import inspect
 import time
 import os
 import cv2
 import re
 import subprocess
 import psutil
-from flask import Flask, Response, render_template_string, jsonify, request
+from flask import Flask, Response, render_template_string, jsonify, request, send_file, send_from_directory
 from flask_restful import Resource, Api
 from threading import Condition, Lock
 import threading
@@ -18,6 +19,7 @@ import struct
 import numpy as np
 from ultralytics import YOLO
 import gc
+import shrimp_tiled  # Phase 1: tiled small-object detection (see shrimp_tiled.py)
 
 # Initialize Flask app
 app = Flask(__name__)
@@ -25,10 +27,139 @@ api = Api(app)
 
 # --- AI STATE VARIABLES ---
 ai_enabled = False
-current_model_name = "yolo11n.pt"
+current_model_name = "shrimp_red_n.pt"   # default model (2026-09-27: the fine-tuned
+                                         # shrimp model is now the default)
 print(f"Loading initial YOLO model: {current_model_name}...")
 model = None  # YOLO(current_model_name)
 model_lock = Lock()  
+
+# --- Phase 1: shrimp tiled-detection state (see shrimp_tiled.py) ---
+SHRIMP_MODEL = "shrimp_red_n.pt"
+SHRIMP_TILED_ENABLED = True
+SHRIMP_DETECT_INTERVAL = 0.0   # no sleep between passes (continuous inference);
+                                # cycle ~= pass time (~1.6 s with 6 tiles on the Pi)
+                                # for the snappiest tracking. 2026-09-27: 0.5 -> 0.0
+                                # (2026-09-26: 4.0 -> 0.5).
+_shrimp_dets = []              # latest detections: [[conf, cls, x1, y1, x2, y2], ...]
+_shrimp_dets_lock = Lock()
+_last_frame = None             # latest encoded frame for the shrimp worker;
+                               # cleared to None when the last viewer leaves, so
+                               # the worker NEVER infers on a stale frame
+_shrimp_last_update = None     # epoch seconds of last tiled inference
+shrimp_state = shrimp_tiled.new_state()  # motion gate + static-FP registry
+                               # (worker-owned; replaced with a fresh one when
+                               # the last viewer disconnects)
+# --- Phase 1.2: temporal hold (keep the box briefly through still/eating periods) ---
+# A resting/eating shrimp can sit below MOTION_THRESH for a pass or two, so
+# update() can return empty even though the shrimp is still in frame. Hold the
+# last non-empty detections for SHRIMP_HOLD_TTL_S after the last successful
+# detection, then clear. Any new detection replaces the box immediately, so a
+# moving shrimp tracks in near real time and a stale box vanishes as soon as
+# the worker next runs.
+SHRIMP_HOLD_TTL_S = 2.5   # hold the box through a full worker pass (~1.6-2 s) so
+                          # it doesn't flicker out between inferences; a new
+                          # detection replaces it immediately, so tracking stays
+                          # near real time (2026-09-28: 1.0 -> 2.5 to match the
+                          # ~2 s AI cadence target).
+_shrimp_last_detection = None  # epoch seconds of last non-empty detection
+
+# --- Label shrimp dataset (Phase B: in-domain labels for the retrain) ---
+# Convention (same as auto_annotate.py): labels/<stem>.txt in YOLO format,
+# class 0; a MISSING label file = unlabeled, an EMPTY file = labeled negative.
+LABEL_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "shrimp_dataset")
+LABEL_RAW_DIR = os.path.join(LABEL_ROOT, "raw")
+LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
+
+# --- Eval-split viewer (old/new model predictions vs ground truth) ---
+# Held-out eval set (never enters training). The "old" model is the currently
+# deployed one (already loaded for the live stream); the "new" model is the
+# latest kernel output. NEW_MODEL_PATH is configurable — point it at any .pt
+# (e.g. /tmp/opencode/kaggle_out_latest/best.pt after an auto-deploy run).
+EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
+EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
+OLD_MODEL_PATH = "shrimp_red_n.pt"
+NEW_MODEL_PATH = "/tmp/opencode/kaggle_out_latest/best.pt"
+_new_model = None          # lazily loaded YOLO for the "new" layer
+_new_model_lock = Lock()
+
+# --- In-service frame collection (watching-only: zero extra camera wakes) ---
+COLLECT_ENABLED = True
+COLLECT_INTERVAL_S = 600       # seconds between saved frames (while a viewer is active)
+COLLECT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "shrimp_dataset", "raw")
+_last_collect_ts = 0.0
+
+
+def _maybe_collect(img):
+    """Save one frame for the in-domain dataset. Called from the worker only
+    while a viewer is active; I/O errors are logged and never kill the worker."""
+    global _last_collect_ts
+    now = time.time()
+    if now - _last_collect_ts < COLLECT_INTERVAL_S:
+        return
+    try:
+        os.makedirs(COLLECT_DIR, exist_ok=True)
+        name = time.strftime("capture_%Y-%m-%d_%H-%M-%S.jpg")
+        if cv2.imwrite(os.path.join(COLLECT_DIR, name), img):
+            _last_collect_ts = now
+            print(f"[collector] saved {name} (viewer active)", flush=True)
+    except Exception as e:
+        print(f"[collector] {e}", flush=True)
+
+
+def _shrimp_worker():
+    """Periodically re-runs tiled shrimp detection on the latest frame and caches
+    the boxes so the live feed can draw them without blocking on inference.
+
+    Runs ONLY while a viewer is connected (viewer_count > 0): without this gate
+    the worker inferred on the stale frame 24/7 and burned ~1 CPU core even
+    with nobody watching."""
+    global _shrimp_dets, _shrimp_last_update, _shrimp_last_detection
+    while True:
+        time.sleep(SHRIMP_DETECT_INTERVAL)
+        try:
+            with lock:
+                viewers = viewer_count
+            if not (SHRIMP_TILED_ENABLED and ai_enabled
+                    and current_model_name == SHRIMP_MODEL and viewers > 0):
+                time.sleep(0.2)
+                continue
+            fb = _last_frame
+            if fb is None:
+                continue
+            img = cv2.imdecode(np.frombuffer(fb, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            with model_lock:
+                if model is None:
+                    continue
+                dets = shrimp_tiled.update(shrimp_state, model, img)
+            with _shrimp_dets_lock:
+                if dets:
+                    _shrimp_dets = dets
+                    _shrimp_last_detection = time.time()
+                elif _shrimp_dets and _shrimp_last_detection is not None \
+                        and time.time() - _shrimp_last_detection > SHRIMP_HOLD_TTL_S:
+                    # Temporal hold expired: the shrimp has been gone for more
+                    # than SHRIMP_HOLD_TTL_S, so clear the stale box.
+                    _shrimp_dets = []
+                    _shrimp_last_detection = None
+                _shrimp_last_update = time.time()
+            # Collection happens after releasing model_lock, outside all locks.
+            if COLLECT_ENABLED:
+                _maybe_collect(img)
+        except Exception as e:
+            print(f"[shrimp worker] {e}", flush=True)
+
+# Global variables (defined BEFORE the shrimp worker thread starts: the worker
+# reads viewer_count / lock on every pass, so they must be bound at import time
+# or the worker dies with NameError and detection never runs).
+viewer_count = 0
+lock = Lock()
+
+_threading = threading.Thread(target=_shrimp_worker, daemon=True)
+_threading.start()
 
 # Shared buffer for streaming
 class StreamingOutput(io.BufferedIOBase):
@@ -41,10 +172,7 @@ class StreamingOutput(io.BufferedIOBase):
             self.frame = buf
             self.condition.notify_all()
 
-# Global variables
 picam2 = Picamera2()
-viewer_count = 0  
-lock = Lock()  
 output = StreamingOutput()
 
 # Detect max resolution
@@ -68,23 +196,62 @@ encoder = MJPEGEncoder()
 encoder.output = FileOutput(output)
 
 # Start & Stop Camera Functions
+# Keep-alive grace: browsers frequently drop and immediately reconnect the
+# /video_feed connection. Tearing down the full 2560x1440 sensor/ISP pipeline
+# on every blip causes repeated CPU spikes, so the stop is deferred and can be
+# cancelled by a returning viewer.
+KEEPALIVE_S = 10
+_stop_timer = None
+
 def start_camera():
-    global picam2
+    global picam2, _stop_timer
+    if _stop_timer is not None:
+        _stop_timer.cancel()
+        _stop_timer = None
     if not picam2.started:
-        print("Starting camera stream...")
+        print("Starting camera stream...", flush=True)
         picam2.start_encoder(encoder)
         picam2.start()
 
 def stop_camera():
-    global picam2
+    global picam2, _stop_timer
+    _stop_timer = None
     if picam2.started:
-        print("Stopping camera stream (no viewers)...")
+        print("Stopping camera stream (no viewers)...", flush=True)
         picam2.stop_encoder()
         picam2.stop()
 
+def _schedule_camera_stop():
+    """Defer stop_camera() by KEEPALIVE_S so brief browser reconnects are absorbed."""
+    global _stop_timer
+    if _stop_timer is not None:
+        _stop_timer.cancel()
+    _stop_timer = threading.Timer(KEEPALIVE_S, stop_camera)
+    _stop_timer.daemon = True
+    _stop_timer.start()
+    print(f"Camera keep-alive: stopping in {KEEPALIVE_S}s unless a viewer returns...",
+          flush=True)
+
 # Generate frames for streaming
+def _client_gone(sock) -> bool:
+    """Detect whether the viewing client disconnected. The werkzeug dev server
+    does not reliably close a streaming generator when the client goes away
+    (the abandoned iterator can linger until GC, holding a viewer slot and the
+    camera alive for minutes). A non-blocking PEEK read sees EOF (b'') or an
+    error as soon as the client closes; a present byte or EAGAIN means the
+    connection is still alive. PEEK never consumes data."""
+    if sock is None:
+        return False
+    try:
+        data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        return data == b""
+    except (BlockingIOError, InterruptedError):
+        return False          # EAGAIN: connected, nothing pending
+    except OSError:
+        return True           # reset/closed: treat as gone
+
 def genFrames(sock=None):
-    global viewer_count, ai_enabled, model
+    global viewer_count, ai_enabled, model, _last_frame, _shrimp_dets, shrimp_state
 
     with lock:
         viewer_count += 1  
@@ -113,6 +280,12 @@ def genFrames(sock=None):
     try:
         timeout = 2
         while True:
+            # Detect client disconnect promptly. Without this, a dead viewer
+            # keeps its slot (and the camera + detection worker) alive until
+            # GC finally closes the abandoned generator (~minutes).
+            if _client_gone(sock):
+                print("Viewer disconnected (socket EOF) — releasing slot", flush=True)
+                break
             with output.condition:
                 start_time = time.time()
                 output.condition.wait(timeout)
@@ -130,18 +303,38 @@ def genFrames(sock=None):
 
             # --- AI INFERENCE LOGIC ---
             if ai_enabled:
-                nparr = np.frombuffer(frame_bytes, np.uint8)
-                img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-
-                if img is not None:
-                    with model_lock: 
-                        results = model(img, imgsz=320, verbose=False)
-                    
-                    annotated_img = results[0].plot()
-                    _, buffer = cv2.imencode('.jpg', annotated_img)
-                    final_frame = buffer.tobytes()
+                if SHRIMP_TILED_ENABLED and current_model_name == SHRIMP_MODEL:
+                    # Shrimp model: feed the worker the latest frame, then draw the
+                    # cached tiled detections (no per-frame blocking inference).
+                    # The worker runs at ~2 s cadence; when there are no boxes to
+                    # draw we pass the raw frame through untouched (no decode /
+                    # re-encode), so the stream stays smooth and CPU-light between
+                    # detections.
+                    _last_frame = frame_bytes
+                    with _shrimp_dets_lock:
+                        dets = list(_shrimp_dets)
+                    if dets:
+                        img = cv2.imdecode(np.frombuffer(frame_bytes, np.uint8),
+                                           cv2.IMREAD_COLOR)
+                        if img is not None:
+                            annotated_img = shrimp_tiled.annotate(img, dets)
+                            _, buffer = cv2.imencode('.jpg', annotated_img)
+                            final_frame = buffer.tobytes()
+                        else:
+                            final_frame = frame_bytes
+                    else:
+                        final_frame = frame_bytes
                 else:
-                    final_frame = frame_bytes 
+                    nparr = np.frombuffer(frame_bytes, np.uint8)
+                    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                    if img is not None:
+                        with model_lock:
+                            results = model(img, imgsz=320, verbose=False)
+                        annotated_img = results[0].plot()
+                        _, buffer = cv2.imencode('.jpg', annotated_img)
+                        final_frame = buffer.tobytes()
+                    else:
+                        final_frame = frame_bytes
             else:
                 final_frame = frame_bytes 
 
@@ -152,9 +345,20 @@ def genFrames(sock=None):
         if watchdog is not None:
             watchdog.cancel()
         with lock:
-            viewer_count -= 1  
-            if viewer_count == 0:
-                stop_camera()  
+            viewer_count -= 1
+            no_viewers = (viewer_count == 0)
+        if no_viewers:
+            # Last viewer left: stop the worker from inferring on a stale frame
+            # and clear cached boxes so a reconnect doesn't draw old boxes.
+            # Fresh gate state too: a background model / FP registry from hours
+            # ago (possibly a different lighting) would be wrong for the next
+            # session, and the registry's pixel coordinates assume the same view.
+            _last_frame = None
+            with _shrimp_dets_lock:
+                _shrimp_dets = []
+                _shrimp_last_detection = None
+            shrimp_state = shrimp_tiled.new_state()
+            _schedule_camera_stop()  
 
 # --- MAIN DASHBOARD HTML ---
 HTML_PAGE = """
@@ -197,11 +401,14 @@ HTML_PAGE = """
                     <option value="yolo11n.pt">Nano (Fastest, Recommended)</option>
                     <option value="yolo11s.pt">Small (Slower)</option>
                     <option value="yolo11m.pt">Medium (Very Slow)</option>
+                    <option value="shrimp_red_n.pt" selected>Shrimp (Red/Dwarf, Fine-tuned)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
             </div>
             <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
+            <a href="/label" class="full-screen-btn" style="background-color:#6f42c1;">🦐 Label Shrimp Dataset</a>
+            <a href="/eval" class="full-screen-btn" style="background-color:#17a2b8;">🧪 Eval Split (old/new/GT)</a>
         </div>
 
         <div class="controls">
@@ -360,6 +567,276 @@ CAM_HTML_PAGE = """
 </html>
 """
 
+# --- LABEL SHRIMP PAGE (Phase B dataset labeling) ---
+LABEL_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Label Shrimp</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #1e1e24; color: #eee; }
+        h2 { margin: 0 0 12px; }
+        h2 a { font-size: 14px; color: #4da6ff; text-decoration: none; }
+        .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+        button { padding: 8px 14px; cursor: pointer; border: none; border-radius: 6px; font-weight: bold; font-size: 14px; }
+        button:hover { filter: brightness(1.15); }
+        button:disabled { opacity: .5; cursor: wait; }
+        .primary { background: #28a745; color: white; }
+        .warn { background: #6c757d; color: white; }
+        .danger { background: #dc3545; color: white; }
+        .size { background: #343a46; color: #fff; }
+        .preset.active { outline: 3px solid #ffc107; }
+        #stage { position: relative; display: inline-block; max-width: 100%; }
+        #frame { display: block; width: 100%; height: auto; border: 2px solid #444; border-radius: 6px; }
+        #overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+        #progress { height: 10px; background: #343a46; border-radius: 5px; overflow: hidden; width: 320px; }
+        #progress > div { height: 100%; background: #28a745; width: 0%; transition: width .3s; }
+        #status { font-size: 14px; color: #9aa; }
+        kbd { background: #343a46; padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+        #hint { font-size: 13px; color: #889; }
+        code { background: #2a2a33; padding: 1px 5px; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <h2>🦐 Label Shrimp <a href="/">← Dashboard</a></h2>
+    <div class="bar">
+        <div id="progress"><div id="progressBar"></div></div>
+        <span id="status">loading…</span>
+    </div>
+    <div class="bar">
+        <button class="primary" id="btnSave">💾 Save (Enter)</button>
+        <button class="warn" id="btnSkip">⏭ Skip — no shrimp (S)</button>
+        <button class="warn" id="btnUndo">↩ Undo (U)</button>
+        <button class="danger" id="btnClear">Clear (C)</button>
+        <button id="btnCapture">📷 Capture new frame</button>
+        <button id="btnCapture5">📷 Capture 5 (burst)</button>
+        <span style="margin-left:12px">Box size:</span>
+        <button class="size preset" data-w="120" data-h="70">S 120×70</button>
+        <button class="size preset active" data-w="200" data-h="110">M 200×110</button>
+        <button class="size preset" data-w="320" data-h="160">L 320×160</button>
+        <button class="size" id="btnGrow">+10</button>
+        <button class="size" id="btnShrink">−10</button>
+        <span id="sizeLabel" style="font-size:13px;color:#9aa"></span>
+    </div>
+    <div id="stage">
+        <img id="frame" alt="" crossorigin="anonymous">
+        <canvas id="overlay"></canvas>
+    </div>
+    <p id="hint">
+        Click the shrimp to drop a box of the chosen size (point mode) · click-drag to draw an exact
+        rectangle · click a box's × to delete just that one · <kbd>U</kbd> undo · <kbd>C</kbd> clear ·
+        <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save
+    </p>
+    <div id="done" style="display:none">
+        <h3>Queue empty 🎉</h3>
+        <p id="doneStats"></p>
+        <p>Next step on the Pi: <code>python3 pack_dataset.py</code> (adds <code>--carve-eval</code>
+        before the first train to hold out 10%), then <code>--push</code> to Kaggle and run the
+        fine-tune (see handoff notes in the repo).</p>
+    </div>
+<script>
+let queue = [];      // unlabeled frame names
+let current = null;  // frame name being labeled
+let boxes = [];      // [{x1,y1,x2,y2}] in FULL-frame pixels
+let sizeW = 200, sizeH = 110;   // point-mode box size (full-frame px)
+const DRAG_THRESH = 8;          // display px before a press becomes a drag
+
+const img = document.getElementById('frame');
+const cv = document.getElementById('overlay');
+const ctx = cv.getContext('2d');
+
+const scaleX = () => img.naturalWidth / cv.clientWidth;
+const scaleY = () => img.naturalHeight / cv.clientHeight;
+
+function syncCanvas() {
+    if (!img.naturalWidth) return;
+    cv.width = img.clientWidth;
+    cv.height = img.clientHeight;
+    draw();
+}
+function draw() {
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    const sx = 1 / scaleX(), sy = 1 / scaleY();
+    boxes.forEach((b, i) => {
+        const x = b.x1 * sx, y = b.y1 * sy, w = (b.x2 - b.x1) * sx, h = (b.y2 - b.y1) * sy;
+        ctx.strokeStyle = '#ff3b30';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x, y, w, h);
+        ctx.fillStyle = '#ff3b30';
+        ctx.font = 'bold 16px Arial';
+        ctx.fillText(String(i + 1), x + 4, Math.max(16, y - 6));
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 15px Arial';
+        ctx.fillText('×', x + w - 17, y + 17);   // delete marker
+    });
+    if (rubber) {
+        ctx.strokeStyle = '#00e676';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(rubber.x, rubber.y, rubber.w, rubber.h);
+        ctx.setLineDash([]);
+    }
+}
+let rubber = null, downPt = null;
+
+cv.addEventListener('pointerdown', (e) => {
+    downPt = [e.clientX, e.clientY];
+    rubber = null;
+    cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', (e) => {
+    if (!downPt) return;
+    const r = cv.getBoundingClientRect();
+    const dx = e.clientX - downPt[0], dy = e.clientY - downPt[1];
+    if (Math.hypot(dx, dy) > DRAG_THRESH) {
+        rubber = { x: Math.min(downPt[0] - r.left, e.clientX - r.left),
+                   y: Math.min(downPt[1] - r.top, e.clientY - r.top),
+                   w: Math.abs(dx), h: Math.abs(dy) };
+        draw();
+    }
+});
+cv.addEventListener('pointerup', (e) => {
+    if (!downPt) return;
+    const r = cv.getBoundingClientRect();
+    if (rubber) {
+        // Box mode: exact dragged rectangle, display px -> full-frame px
+        addBox(rubber.x * scaleX(), rubber.y * scaleY(),
+               (rubber.x + rubber.w) * scaleX(), (rubber.y + rubber.h) * scaleY());
+    } else {
+        // × hit-test: click inside a box's delete marker removes just that box
+        const sx = 1 / scaleX(), sy = 1 / scaleY();
+        for (let i = boxes.length - 1; i >= 0; i--) {
+            const b = boxes[i];
+            const mx = b.x2 * sx - 11, my = b.y1 * sy + 9;
+            if (Math.abs(e.clientX - r.left - mx) < 10 && Math.abs(e.clientY - r.top - my) < 10) {
+                boxes.splice(i, 1);
+                downPt = null; rubber = null; draw();
+                return;
+            }
+        }
+        // Point mode: centered preset box at the click (display -> full-frame)
+        const fx = (e.clientX - r.left) * scaleX();
+        const fy = (e.clientY - r.top) * scaleY();
+        addBox(fx - sizeW / 2, fy - sizeH / 2, fx + sizeW / 2, fy + sizeH / 2);
+    }
+    downPt = null; rubber = null; draw();
+});
+function addBox(x1, y1, x2, y2) {
+    const W = img.naturalWidth, H = img.naturalHeight;
+    boxes.push({ x1: Math.max(0, Math.min(x1, W)), y1: Math.max(0, Math.min(y1, H)),
+                 x2: Math.max(0, Math.min(x2, W)), y2: Math.max(0, Math.min(y2, H)) });
+    draw();
+}
+
+async function loadQueue() {
+    const d = await (await fetch('/api/label/frames')).json();
+    queue = d.frames;
+    updateStatus(d);
+    if (queue.length) loadFrame(queue[0]);
+    else showDone(d);
+}
+function updateStatus(d) {
+    const el = document.getElementById('status');
+    if (current) el.innerText = current + '  —  ' +
+        d.labeled + ' labeled · ' + d.skipped + ' skipped · ' + queue.length + ' remaining';
+    const total = d.total || 1;
+    document.getElementById('progressBar').style.width =
+        (100 * (d.labeled + d.skipped) / total) + '%';
+    document.getElementById('sizeLabel').innerText = sizeW + '×' + sizeH + 'px';
+}
+function showDone(d) {
+    document.getElementById('stage').style.display = 'none';
+    document.getElementById('done').style.display = 'block';
+    document.getElementById('doneStats').innerText =
+        'Dataset complete: ' + d.labeled + ' frames with shrimp, ' + d.skipped + ' negatives.';
+}
+function loadFrame(name) {
+    current = name;
+    boxes = [];
+    img.src = '/label/frame/' + encodeURIComponent(name) + '?t=' + Date.now();
+    document.getElementById('status').innerText = 'loading… ' + name;
+}
+img.onload = () => { syncCanvas(); updateStatus({ labeled: 0, skipped: 0, total: 1 }); fetch('/api/label/frames').then(r=>r.json()).then(updateStatus); };
+window.addEventListener('resize', syncCanvas);
+
+async function save() {
+    if (!current) return;
+    if (!boxes.length) { alert('No boxes on this frame — add one, or use Skip.'); return; }
+    const d = await (await fetch('/api/label/save', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: current, boxes })
+    })).json();
+    if (d.status !== 'ok') { alert(d.message); return; }
+    loadQueue();
+}
+async function skip() {
+    if (!current) return;
+    const d = await (await fetch('/api/label/skip', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: current })
+    })).json();
+    if (d.status !== 'ok') { alert(d.message); return; }
+    loadQueue();
+}
+async function capture(count) {
+    const btns = [document.getElementById('btnCapture'),
+                  document.getElementById('btnCapture5')];
+    btns.forEach(b => b.disabled = true);   // a 5-shot burst takes ~12 s
+    try {
+        const d = await (await fetch('/api/label/capture', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ count: count || 1 })
+        })).json();
+        const names = d.names || (d.status === 'ok' ? [d.name] : []);
+        if (d.skipped_dark) alert(d.skipped_dark + ' frame(s) too dark, not saved.');
+        if (d.status === 'skipped') { alert(d.message); return; }
+        if (names.length) {
+            const d2 = await (await fetch('/api/label/frames')).json();
+            queue = d2.frames;
+            updateStatus(d2);
+            const first = names.find(n => queue.includes(n));
+            if (first) loadFrame(first);  // label the fresh frame(s) now
+            else loadQueue();
+        } else if (d.status !== 'ok') {
+            alert(d.message || 'capture failed');
+        }
+    } finally {
+        btns.forEach(b => b.disabled = false);
+    }
+}
+document.getElementById('btnSave').onclick = save;
+document.getElementById('btnSkip').onclick = skip;
+document.getElementById('btnUndo').onclick = () => { boxes.pop(); draw(); };
+document.getElementById('btnClear').onclick = () => { boxes = []; draw(); };
+document.getElementById('btnCapture').onclick = () => capture(1);
+document.getElementById('btnCapture5').onclick = () => capture(5);
+document.getElementById('btnGrow').onclick = () => { sizeW += 10; sizeH = Math.round(sizeW * 0.55); updateSize(); };
+document.getElementById('btnShrink').onclick = () => { sizeW = Math.max(40, sizeW - 10); sizeH = Math.round(sizeW * 0.55); updateSize(); };
+function updateSize() {
+    document.querySelectorAll('.preset').forEach(b => b.classList.remove('active'));
+    document.getElementById('sizeLabel').innerText = sizeW + '×' + sizeH + 'px';
+}
+document.querySelectorAll('.preset').forEach(b => {
+    b.onclick = () => {
+        sizeW = +b.dataset.w; sizeH = +b.dataset.h;
+        document.querySelectorAll('.preset').forEach(x => x.classList.remove('active'));
+        b.classList.add('active');
+        updateSize();
+    };
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'u' || e.key === 'U') { boxes.pop(); draw(); }
+    else if (e.key === 'c' || e.key === 'C') { boxes = []; draw(); }
+    else if (e.key === 's' || e.key === 'S') { skip(); }
+    else if (e.key === 'Enter') { save(); }
+});
+loadQueue();
+</script>
+</body>
+</html>
+"""
+
 # --- FLASK ROUTES ---
 @app.route('/')
 def index():
@@ -369,10 +846,392 @@ def index():
 def cam_page():
     return render_template_string(CAM_HTML_PAGE)
 
+# --- LABEL SHRIMP DATASET (Phase B) ---
+
+def _label_paths(name):
+    """Return (raw_path, label_path) for a raw-frame basename, else (None, None).
+    Basename-only check keeps this safe against path traversal."""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None, None
+    raw_p = os.path.join(LABEL_RAW_DIR, name)
+    if not os.path.isfile(raw_p):
+        return None, None
+    return raw_p, os.path.join(LABEL_LABELS_DIR,
+                               os.path.splitext(name)[0] + ".txt")
+
+
+def _label_counts():
+    os.makedirs(LABEL_LABELS_DIR, exist_ok=True)
+    unlabeled, labeled, skipped = [], 0, 0
+    if os.path.isdir(LABEL_RAW_DIR):
+        frames = sorted(f for f in os.listdir(LABEL_RAW_DIR)
+                        if f.lower().endswith((".jpg", ".jpeg", ".png")))
+        for f in frames:
+            lp = os.path.join(LABEL_LABELS_DIR, os.path.splitext(f)[0] + ".txt")
+            if not os.path.exists(lp):
+                unlabeled.append(f)
+            elif os.path.getsize(lp) == 0:
+                skipped += 1
+            else:
+                labeled += 1
+    return unlabeled, labeled, skipped
+
+
+def _write_label(label_path, lines):
+    """Atomic label-file write (tmp + rename); lines = YOLO '0 cx cy w h' rows."""
+    os.makedirs(os.path.dirname(label_path), exist_ok=True)
+    tmp = label_path + ".tmp"
+    with open(tmp, "w") as f:
+        for line in lines:
+            f.write(line + "\n")
+    os.replace(tmp, label_path)
+
+
+@app.route('/label')
+def label_page():
+    return render_template_string(LABEL_PAGE)
+
+
+@app.route('/label/frame/<name>')
+def label_frame(name):
+    raw_p, _ = _label_paths(name)
+    if raw_p is None:
+        return "frame not found", 404
+    return send_file(raw_p, mimetype="image/jpeg", conditional=True)
+
+
+@app.route('/api/label/frames')
+def label_frames():
+    unlabeled, labeled, skipped = _label_counts()
+    return jsonify({"frames": unlabeled, "labeled": labeled,
+                    "skipped": skipped,
+                    "total": len(unlabeled) + labeled + skipped})
+
+
+@app.route('/api/label/save', methods=['POST'])
+def label_save():
+    """Save boxes for a frame as a YOLO class-0 label file (atomic)."""
+    data = request.get_json(silent=True) or {}
+    raw_p, label_p = _label_paths(data.get("name", ""))
+    if raw_p is None:
+        return jsonify({"status": "error", "message": "unknown frame"}), 400
+    boxes = data.get("boxes") or []
+    if not boxes:
+        return jsonify({"status": "error",
+                        "message": "no boxes — use Skip for shrimp-less frames"}), 400
+    img = cv2.imread(raw_p)
+    if img is None:
+        return jsonify({"status": "error", "message": "unreadable frame"}), 500
+    H, W = img.shape[:2]
+    lines = []
+    for b in boxes:
+        try:
+            x1 = max(0.0, min(float(b["x1"]), float(W)))
+            y1 = max(0.0, min(float(b["y1"]), float(H)))
+            x2 = max(0.0, min(float(b["x2"]), float(W)))
+            y2 = max(0.0, min(float(b["y2"]), float(H)))
+        except (TypeError, ValueError, KeyError):
+            continue
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            continue  # degenerate after clamping
+        lines.append(f"0 {(x1 + x2) / 2 / W:.6f} {(y1 + y2) / 2 / H:.6f} "
+                     f"{(x2 - x1) / W:.6f} {(y2 - y1) / H:.6f}")
+    if not lines:
+        return jsonify({"status": "error",
+                        "message": "all boxes degenerate after clamping"}), 400
+    _write_label(label_p, lines)
+    unlabeled, labeled, skipped = _label_counts()
+    return jsonify({"status": "ok", "boxes": len(lines), "labeled": labeled,
+                    "skipped": skipped, "remaining": len(unlabeled),
+                    "next": unlabeled[0] if unlabeled else None})
+
+
+@app.route('/api/label/skip', methods=['POST'])
+def label_skip():
+    """Mark a frame as a negative sample (empty label file)."""
+    data = request.get_json(silent=True) or {}
+    raw_p, label_p = _label_paths(data.get("name", ""))
+    if raw_p is None:
+        return jsonify({"status": "error", "message": "unknown frame"}), 400
+    _write_label(label_p, [])  # empty file = labeled negative
+    unlabeled, labeled, skipped = _label_counts()
+    return jsonify({"status": "ok", "labeled": labeled, "skipped": skipped,
+                    "remaining": len(unlabeled),
+                    "next": unlabeled[0] if unlabeled else None})
+
+
+@app.route('/api/label/capture', methods=['POST'])
+def label_capture():
+    """Grab fresh frame(s) into the label queue (wakes the camera if asleep;
+    same flush-frame + brightness logic as the /capture route, but saves
+    straight into shrimp_dataset/raw/). Body: {"count": N} (default 1, max 10)
+    for a burst of N frames ~2 s apart — a moving shrimp needs a few shots
+    to land a clean one."""
+    data = request.get_json(silent=True) or {}
+    try:
+        count = max(1, min(10, int(data.get("count", 1))))
+    except (TypeError, ValueError):
+        count = 1
+    was_already_running = picam2.started
+    if not was_already_running:
+        picam2.start()
+        time.sleep(2)  # let the sensor warm up
+    names, skipped_dark = [], 0
+    try:
+        for i in range(count):
+            _ = picam2.capture_array()  # flush the stale/dark frame
+            time.sleep(0.5)
+            arr = picam2.capture_array()
+            brightness = float(np.mean(arr))
+            if brightness < 100.0:
+                skipped_dark += 1
+                continue
+            os.makedirs(LABEL_RAW_DIR, exist_ok=True)
+            name = time.strftime("capture_%Y-%m-%d_%H-%M-%S.jpg")
+            cv2.imwrite(os.path.join(LABEL_RAW_DIR, name),
+                        cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+            names.append(name)
+            if i < count - 1:
+                time.sleep(1.5)  # land in the next second -> unique filename
+        if not names:
+            return jsonify({"status": "skipped",
+                            "message": f"all {count} frames too dark"})
+        return jsonify({"status": "ok", "names": names, "name": names[0],
+                        "skipped_dark": skipped_dark})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e),
+                        "names": names}), 500
+    finally:
+        if not was_already_running:
+            stop_camera()
+
+
+# --- EVAL-SPLIT VIEWER (old/new model predictions vs ground truth) ---
+EVAL_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Eval Split</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #1e1e24; color: #eee; }
+        h2 { margin: 0 0 12px; }
+        h2 a { font-size: 14px; color: #4da6ff; text-decoration: none; }
+        .bar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+        button { padding: 8px 14px; cursor: pointer; border: none; border-radius: 6px; font-weight: bold; font-size: 14px; }
+        button:hover { filter: brightness(1.15); }
+        .nav { background: #343a46; color: #fff; }
+        #stage { position: relative; display: inline-block; max-width: 100%; }
+        #frame { display: block; width: 100%; height: auto; border: 2px solid #444; border-radius: 6px; }
+        .layer { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
+        .legend { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+        .legend label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+        .swatch { display: inline-block; width: 22px; height: 12px; border-radius: 3px; }
+        #status { font-size: 14px; color: #9aa; }
+    </style>
+</head>
+<body>
+    <h2>🧪 Eval Split <a href="/">← Dashboard</a></h2>
+    <div class="bar">
+        <button class="nav" id="btnPrev">← Prev</button>
+        <button class="nav" id="btnNext">Next →</button>
+        <span id="status">loading…</span>
+    </div>
+    <div class="bar legend">
+        <label><input type="checkbox" id="chkOld" checked><span class="swatch" style="background:#ff3b30"></span> Old model</label>
+        <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:#00e676"></span> New model</label>
+        <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:#4da6ff"></span> Ground truth</label>
+    </div>
+    <div id="stage">
+        <img id="frame" alt="" crossorigin="anonymous">
+        <img id="layerOld" class="layer" alt="" style="display:none">
+        <img id="layerNew" class="layer" alt="" style="display:none">
+        <img id="layerGt" class="layer" alt="" style="display:none">
+    </div>
+<script>
+let frames = [];
+let idx = 0;
+const img = document.getElementById('frame');
+const layers = {
+    old: document.getElementById('layerOld'),
+    new: document.getElementById('layerNew'),
+    gt: document.getElementById('layerGt')
+};
+const chk = {
+    old: document.getElementById('chkOld'),
+    new: document.getElementById('chkNew'),
+    gt: document.getElementById('chkGt')
+};
+
+function syncLayers() {
+    for (const k of ['old', 'new', 'gt']) {
+        layers[k].style.display = chk[k].checked ? 'block' : 'none';
+    }
+}
+function loadFrame() {
+    const name = frames[idx];
+    document.getElementById('status').innerText =
+        (idx + 1) + ' / ' + frames.length + '  —  ' + name;
+    img.src = '/eval/frame/' + encodeURIComponent(name) + '?t=' + Date.now();
+    for (const k of ['old', 'new', 'gt']) {
+        layers[k].src = '/eval/annotated/' + encodeURIComponent(name) + '/' + k + '.png?t=' + Date.now();
+    }
+}
+async function init() {
+    const d = await (await fetch('/api/eval/frames')).json();
+    frames = d.frames;
+    if (!frames.length) { document.getElementById('status').innerText = 'no eval frames'; return; }
+    syncLayers();
+    loadFrame();
+}
+document.getElementById('btnPrev').onclick = () => { if (frames.length) { idx = (idx - 1 + frames.length) % frames.length; loadFrame(); } };
+document.getElementById('btnNext').onclick = () => { if (frames.length) { idx = (idx + 1) % frames.length; loadFrame(); } };
+for (const k of ['old', 'new', 'gt']) chk[k].onchange = syncLayers;
+init();
+</script>
+</body>
+</html>
+"""
+
+
+def _eval_frames():
+    """Sorted list of eval image basenames (jpg/png/jpeg)."""
+    if not os.path.isdir(EVAL_IMAGES_DIR):
+        return []
+    return sorted(f for f in os.listdir(EVAL_IMAGES_DIR)
+                  if f.lower().endswith((".jpg", ".jpeg", ".png")))
+
+
+def _eval_gt_boxes(name, W, H):
+    """Ground-truth boxes (pixel xyxy) for an eval frame, ROI-filtered so only
+    boxes the tiler can actually see are counted (matches eval_against_labels)."""
+    stem = os.path.splitext(name)[0]
+    lp = os.path.join(EVAL_LABELS_DIR, stem + ".txt")
+    boxes = []
+    if not os.path.isfile(lp):
+        return boxes
+    l, t = shrimp_tiled.ROI_TL
+    r, b = shrimp_tiled.ROI_BR
+    rx0, ry0, rx1, ry1 = l * W, t * H, r * W, b * H
+    for line in open(lp):
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        _, cx, cy, w, h = (float(v) for v in parts[:5])
+        px, py = cx * W, cy * H
+        if not (rx0 <= px < rx1 and ry0 <= py < ry1):
+            continue
+        boxes.append(((cx - w / 2) * W, (cy - h / 2) * H,
+                      (cx + w / 2) * W, (cy + h / 2) * H))
+    return boxes
+
+
+def _get_new_model():
+    """Lazily load and cache the 'new' model (thread-safe)."""
+    global _new_model
+    if _new_model is None:
+        with _new_model_lock:
+            if _new_model is None:
+                _new_model = YOLO(NEW_MODEL_PATH)
+    return _new_model
+
+
+def _get_old_model():
+    """Return the deployed model for the 'old' layer. Prefers the live-stream
+    `model` global (already loaded) but falls back to a lazy load if AI is off."""
+    if model is not None:
+        return model
+    return YOLO(OLD_MODEL_PATH)
+
+
+@app.route('/eval')
+def eval_page():
+    return render_template_string(EVAL_PAGE)
+
+
+@app.route('/api/eval/frames')
+def eval_frames():
+    return jsonify({"frames": _eval_frames()})
+
+
+@app.route('/eval/frame/<name>')
+def eval_frame(name):
+    if "/" in name or "\\" in name or name.startswith("."):
+        return "bad name", 400
+    p = os.path.join(EVAL_IMAGES_DIR, name)
+    if not os.path.isfile(p):
+        return "frame not found", 404
+    return send_file(p, mimetype="image/jpeg", conditional=True)
+
+
+@app.route('/eval/annotated/<name>/<layer>.png')
+def eval_annotated(name, layer):
+    """Return a transparent PNG overlay of boxes for one layer:
+    old=red (deployed model), new=green (NEW_MODEL_PATH), gt=blue (labels)."""
+    if "/" in name or "\\" in name or name.startswith("."):
+        return "bad name", 400
+    if layer not in ("old", "new", "gt"):
+        return "bad layer", 400
+    p = os.path.join(EVAL_IMAGES_DIR, name)
+    if not os.path.isfile(p):
+        return "frame not found", 404
+    img = cv2.imread(p)
+    if img is None:
+        return "unreadable frame", 500
+    H, W = img.shape[:2]
+
+    if layer == "gt":
+        boxes = _eval_gt_boxes(name, W, H)
+        color = (255, 165, 0)  # BGR blue
+        prefix = "GT"
+    else:
+        model_path = OLD_MODEL_PATH if layer == "old" else NEW_MODEL_PATH
+        if not os.path.isfile(model_path):
+            return f"model not found: {model_path}", 404
+        m = _get_old_model() if layer == "old" else _get_new_model()
+        dets = shrimp_tiled.detect_tiled(m, img)
+        boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
+        color = (0, 0, 255) if layer == "old" else (118, 230, 0)  # BGR red / green
+        prefix = "old" if layer == "old" else "new"
+
+    overlay = shrimp_tiled.annotate_boxes(img, boxes, color, label_prefix=prefix,
+                                          transparent=True)
+    ok, buf = cv2.imencode(".png", overlay)
+    if not ok:
+        return "encode failed", 500
+    return Response(buf.tobytes(), mimetype="image/png")
+
+
 @app.route('/video_feed')
 def video_feed():
     sock = request.environ.get('werkzeug.socket')
-    return Response(genFrames(sock), mimetype='multipart/x-mixed-replace; boundary=frame')
+    gen = genFrames(sock)
+
+    # The werkzeug dev server abandons a streaming iterator when the client
+    # goes away (it stops calling next() without closing it), so the
+    # generator's finally block can wait for GC (minutes). This reaper polls
+    # the raw socket and force-closes the generator the moment the client is
+    # gone, so the viewer slot, camera and detection worker are released
+    # promptly.
+    def _reap():
+        # Note: generator objects expose neither .closed (3.13+) nor
+        # .gi_closed on this 3.11 runtime — inspect.getgeneratorstate is
+        # the portable way to detect completion.
+        while inspect.getgeneratorstate(gen) != "GEN_CLOSED":
+            time.sleep(3)
+            if (inspect.getgeneratorstate(gen) != "GEN_CLOSED"
+                    and _client_gone(sock)):
+                print("Reaping disconnected viewer (socket gone) — closing generator",
+                      flush=True)
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+
+    reaper = threading.Thread(target=_reap, daemon=True)
+    reaper.start()
+
+    return Response(gen, mimetype='multipart/x-mixed-replace; boundary=frame')
 
 @app.route('/api/toggle_ai', methods=['POST'])
 def toggle_ai():
@@ -399,7 +1258,7 @@ def switch_model():
     data = request.get_json()
     new_model_name = data.get('model')
 
-    if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt"]:
+    if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "shrimp_red_n.pt"]:
         try:
             with model_lock:
                 print(f"Switching model to {new_model_name}...")
@@ -506,6 +1365,80 @@ threading.Thread(target=_stats_loop, daemon=True).start()
 def stats():
     with _stats_lock:
         return jsonify(dict(_stats))
+
+@app.route('/api/shrimp_dets')
+def shrimp_dets():
+    """Debug endpoint: report what the shrimp detection worker last saw, without
+    needing to eyeball the stream. Boxes are [[conf, cls, x1, y1, x2, y2], ...]
+    in full-frame (2560x1440) pixels."""
+    with _shrimp_dets_lock:
+        dets = list(_shrimp_dets)
+    active = (SHRIMP_TILED_ENABLED and ai_enabled
+              and current_model_name == SHRIMP_MODEL)
+    return jsonify({
+        "active": active,
+        "ai_enabled": ai_enabled,
+        "model": current_model_name,
+        "count": len(dets),
+        "detections": dets,
+        "last_update": _shrimp_last_update,
+        # Phase 1.1 gate diagnostics (calibrate MOTION_THRESH from these):
+        "rejected": list(shrimp_state.get("rejected", [])),
+        "registry": [
+            {"box": [e[0], e[1], e[2], e[3]], "count": e[4],
+             "first_seen": e[5], "last_seen": e[6],
+             "active": e[4] >= shrimp_tiled.REGISTRY_AFTER}
+            for e in shrimp_state.get("registry", [])
+        ],
+        "config": {
+            "conf": shrimp_tiled.CONF,
+            "imgsz": shrimp_tiled.IMGSZ,
+            "tiles": [shrimp_tiled.TILE_COLS, shrimp_tiled.TILE_ROWS],
+            "overlap": shrimp_tiled.TILE_OVERLAP,
+            "roi": [list(shrimp_tiled.ROI_TL), list(shrimp_tiled.ROI_BR)],
+            "max_box_frac": shrimp_tiled.MAX_BOX_FRAC,
+            "detect_interval_s": SHRIMP_DETECT_INTERVAL,
+            "motion_gate": shrimp_tiled.MOTION_GATE,
+            "motion_thresh": shrimp_tiled.MOTION_THRESH,
+            "shape_filter": shrimp_tiled.SHAPE_FILTER,
+            "max_aspect": shrimp_tiled.MAX_ASPECT,
+            "min_box_px": shrimp_tiled.MIN_BOX_PX,
+            "box_scale": shrimp_tiled.BOX_SCALE,
+            "hold_ttl_s": SHRIMP_HOLD_TTL_S,
+        },
+    })
+
+@app.route('/compare')
+def compare_page():
+    """Static grid of CONF-threshold comparison images from compare_out/
+    (generated by the throwaway sweep script): RED=conf0.10, GREEN=conf0.25,
+    BLUE=GT, one annotated frame per eval image."""
+    compare_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compare_out")
+    files = (sorted(f for f in os.listdir(compare_dir) if f.lower().endswith(".jpg"))
+             if os.path.isdir(compare_dir) else [])
+    cells = "".join(
+        f'<figure><img src="/compare/{f}"><figcaption>{f}</figcaption></figure>'
+        for f in files)
+    return f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>CONF comparison</title>
+<style>
+body {{ background:#111; color:#eee; font-family:sans-serif; }}
+.legend {{ font-size:18px; margin:12px 0; }}
+.grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(480px,1fr)); gap:12px; }}
+figure {{ margin:0; }}
+img {{ width:100%; border:1px solid #444; }}
+figcaption {{ font-size:12px; color:#aaa; }}
+</style></head>
+<body>
+<h1>CONF comparison &mdash; v7, 15 eval frames</h1>
+<div class="legend">RED=conf0.10&nbsp;&nbsp;GREEN=conf0.25&nbsp;&nbsp;BLUE=GT</div>
+<div class="grid">{cells}</div>
+</body></html>"""
+
+@app.route('/compare/<path:filename>')
+def compare_image(filename):
+    compare_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compare_out")
+    return send_from_directory(compare_dir, filename)
 
 #################################################################
 #       CAPTURE IMAGE ROUTE                                     #

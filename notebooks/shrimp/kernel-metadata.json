@@ -1,0 +1,13 @@
+{
+  "id": "lufre1/shrimp-yolo-finetune",
+  "title": "shrimp-yolo-finetune",
+  "code_file": "train_shrimp.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "competition_sources": [],
+  "dataset_sources": [],
+  "kernel_sources": []
+}

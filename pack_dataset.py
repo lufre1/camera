@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Pack the labeled in-domain shrimp dataset into a Kaggle-ready folder.
+
+Reads shrimp_dataset/raw/*.jpg + shrimp_dataset/labels/*.txt (label with no
+valid lines = negative), crops each frame to the detection ROI and tiles it
+exactly like the live tiler (shrimp_tiled._tiles: 6x1, 25% overlap) at the
+inference resolution, re-projecting labels into tile coordinates. Splits
+80/20 stratified on (illumination modality x positive/negative) so the val
+split contains all lighting conditions (dim + bright) and both classes, and
+writes shrimp_in_domain/{train,val}/{images,labels} + dataset_metadata.json.
+Frames in shrimp_dataset/eval/ (the held-out set) are excluded from training.
+
+Usage:
+    python3 pack_dataset.py                 # dry run: build folder, print next steps
+    python3 pack_dataset.py --carve-eval    # first hold out 10% (both classes) into shrimp_dataset/eval/
+    python3 pack_dataset.py --push          # also `kaggle datasets create -p shrimp_in_domain`
+    python3 pack_dataset.py --weights       # also package shrimp_red_n.pt as best.pt dataset
+                                            # (second Kaggle dataset the v2 training script needs)
+
+Refuses to pack with fewer than 20 positive (shrimp) frames.
+"""
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+
+import cv2
+import numpy as np
+
+import shrimp_tiled  # reuse the exact live tiler (_tiles / ROI) so training
+                     # inputs are identical to inference
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+RAW = os.path.join(ROOT, "shrimp_dataset", "raw")
+LABELS = os.path.join(ROOT, "shrimp_dataset", "labels")
+EVAL = os.path.join(ROOT, "shrimp_dataset", "eval")
+OUT = os.path.join(ROOT, "shrimp_in_domain")
+WEIGHTS_OUT = os.path.join(ROOT, "shrimp_weights_v1")
+# Training images are tiled ROI crops at the same resolution the live tiler
+# infers at (shrimp_tiled.IMGSZ), so the model sees inputs identical to
+# inference. TARGET is the per-tile inference size.
+TARGET = (shrimp_tiled.IMGSZ, shrimp_tiled.IMGSZ)
+SEED = 42
+MIN_POSITIVES = 20
+KAGGLE = "/home/pi/cam/bin/kaggle"
+
+# Illumination modality buckets (mean frame brightness) used to stratify the
+# val split so it contains all lighting conditions (dim + bright).
+MODALITY_BUCKETS = [(0.0, 100.0, "dim"), (100.0, 120.0, "med"),
+                    (120.0, 1e9, "bright")]
+
+
+def modality_of(img):
+    """Return the modality bucket name for an image's mean brightness."""
+    b = float(img.mean())
+    for lo, hi, name in MODALITY_BUCKETS:
+        if lo <= b < hi:
+            return name
+    return "bright"
+
+
+def time_bucket_of(stem):
+    """Return the capture-day bucket for a frame stem (e.g. 'capture_2026-09-24_12-47-35').
+
+    Falls back to 'unknown' if no YYYY-MM-DD date is present, so the split
+    still works for oddly-named frames."""
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", stem)
+    return m.group(1) if m else "unknown"
+
+
+def kaggle_user():
+    try:
+        with open(os.path.expanduser("~/.kaggle/kaggle.json")) as f:
+            return json.load(f).get("username") or "lufre1"
+    except Exception:
+        return "lufre1"
+
+
+def collect():
+    """{stem: (img_path, label_path, is_positive)} for frames with a label file.
+
+    Frames that are part of the held-out eval set (shrimp_dataset/eval/) are
+    excluded so they never leak into training."""
+    items = {}
+    if not os.path.isdir(LABELS):
+        return items
+    eval_stems = set()
+    if os.path.isdir(os.path.join(EVAL, "images")):
+        for f in os.listdir(os.path.join(EVAL, "images")):
+            eval_stems.add(os.path.splitext(f)[0])
+    for lf in sorted(os.listdir(LABELS)):
+        if not lf.endswith(".txt"):
+            continue
+        stem = lf[:-4]
+        if stem in eval_stems:
+            print(f"excluding eval frame from training: {stem}")
+            continue
+        img = None
+        for ext in (".jpg", ".jpeg", ".png"):
+            p = os.path.join(RAW, stem + ext)
+            if os.path.isfile(p):
+                img = p
+                break
+        if img is None:
+            print(f"warning: label without image, skipping: {lf}")
+            continue
+        n_boxes = sum(1 for line in open(os.path.join(LABELS, lf))
+                      if len(line.split()) >= 5)
+        items[stem] = (img, os.path.join(LABELS, lf), n_boxes > 0)
+    return items
+
+
+def carve_eval(items, frac=0.10, force=False):
+    """Move ~10% of the labeled frames (both classes) to shrimp_dataset/eval/,
+    so the held-out set never enters training (Phase C eval).
+
+    Stratified on (capture day, illumination modality, positive/negative) so the
+    held-out set spans all capture days and lighting conditions (dim + bright),
+    not just one dim burst. With force=True, any stale eval/ set is cleared and
+    rebuilt (a previously hand-carved all-dim eval set is not representative)."""
+    n_pos = sum(1 for *_, p in items.values() if p)
+    if n_pos < 40:
+        print(f"skipping eval carve: only {n_pos} positive frames "
+              f"(a 10%% carve would leave too little training data). "
+              f"Rerun with --carve-eval once >= 40 positives are labeled; "
+              f"live acceptance checks cover verification for now.")
+        return
+    if not force and os.path.isdir(EVAL) and os.listdir(os.path.join(EVAL, "images")):
+        print(f"eval/ already populated (kept as-is); continuing")
+        return
+    if os.path.isdir(EVAL):
+        shutil.rmtree(EVAL)
+    os.makedirs(os.path.join(EVAL, "images"), exist_ok=True)
+    os.makedirs(os.path.join(EVAL, "labels"), exist_ok=True)
+    rng = random.Random(SEED)
+    moved = 0
+    # Bucket by (day, modality, class) so the carve is representative of the
+    # whole pool (all days + all lighting), then sample ~frac from each bucket.
+    buckets = {}
+    for stem, (img, lf, pos) in items.items():
+        im = cv2.imread(img)
+        if im is None:
+            continue
+        buckets.setdefault((time_bucket_of(stem), modality_of(im), pos),
+                           []).append((stem, img, lf))
+    for (day, mod, pos), group in buckets.items():
+        if len(group) < 2:
+            continue
+        for stem, img, lf in rng.sample(group, max(1, round(frac * len(group)))):
+            shutil.move(img, os.path.join(EVAL, "images", os.path.basename(img)))
+            shutil.move(lf, os.path.join(EVAL, "labels", os.path.basename(lf)))
+            del items[stem]
+            moved += 1
+    print(f"carved {moved} frames into {EVAL}")
+
+
+def _tile_frame(img, label_path):
+    """Tile a full frame exactly like the live tiler and re-project labels.
+
+    Crops to the ROI (shrimp_tiled.ROI_TL/ROI_BR), splits into the same tiles
+    as shrimp_tiled._tiles(), and for each tile returns (tile_img, tile_labels)
+    where tile_labels is a list of YOLO rows ('0 cx cy w h', normalized to the
+    tile) for boxes whose center falls inside the tile (clipped to tile bounds).
+    Boxes centered above the ROI are dropped — the live tiler never sees them.
+
+    Returns a list of (tile_image, [label_rows]) — one per tile, including
+    empty (negative) tiles so the model learns to reject background.
+    """
+    H, W = img.shape[:2]
+    x0, y0 = int(W * shrimp_tiled.ROI_TL[0]), int(H * shrimp_tiled.ROI_TL[1])
+    x1, y1 = int(W * shrimp_tiled.ROI_BR[0]), int(H * shrimp_tiled.ROI_BR[1])
+    roi = img[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+
+    # Parse full-frame normalized labels -> pixel boxes (class 0).
+    boxes = []
+    if os.path.exists(label_path):
+        for line in open(label_path):
+            p = line.split()
+            if len(p) >= 5:
+                _, cx, cy, w, h = (float(v) for v in p[:5])
+                boxes.append(((cx - w / 2) * W, (cy - h / 2) * H,
+                              (cx + w / 2) * W, (cy + h / 2) * H))
+
+    out = []
+    for tx0, ty0, tx1, ty1 in shrimp_tiled._tiles(
+            rw, rh, shrimp_tiled.TILE_COLS, shrimp_tiled.TILE_ROWS,
+            shrimp_tiled.TILE_OVERLAP):
+        tile = roi[ty0:ty1, tx0:tx1]
+        th, tw = tile.shape[:2]
+        # Re-project boxes whose center falls inside this tile.
+        rows = []
+        for (bx1, by1, bx2, by2) in boxes:
+            cx = (bx1 + bx2) / 2.0 - x0
+            cy = (by1 + by2) / 2.0 - y0
+            if not (tx0 <= cx < tx1 and ty0 <= cy < ty1):
+                continue
+            # Clip to tile bounds, then normalize to tile w/h (tile-relative).
+            l = max(tx0, bx1 - x0) - tx0
+            t = max(ty0, by1 - y0) - ty0
+            r = min(tx1, bx2 - x0) - tx0
+            b = min(ty1, by2 - y0) - ty0
+            if r - l < 2 or b - t < 2:
+                continue
+            rows.append(f"0 {(l + r) / 2 / tw:.6f} {(t + b) / 2 / th:.6f} "
+                        f"{(r - l) / tw:.6f} {(b - t) / th:.6f}")
+        out.append((tile, rows))
+    return out
+
+
+def build(items):
+    # Clear any stale output from a previous build so the dataset contains only
+    # the freshly generated tiles (old full-frame/downscaled files would
+    # otherwise pollute the pushed dataset with mixed resolutions).
+    for split in ("train", "val"):
+        for kind in ("images", "labels"):
+            d = os.path.join(OUT, split, kind)
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+            os.makedirs(d, exist_ok=True)
+    counts = {"train": [0, 0], "val": [0, 0]}  # [positive, negative]
+    rng = random.Random(SEED + 1)
+
+    # Stratify the val split by (time bucket, illumination modality,
+    # positive/negative) so the held-out val set contains all capture days,
+    # all lighting conditions (dim + bright) and both classes. ~20% of each
+    # bucket goes to val (>=1 where possible). Bucketing by capture day keeps
+    # val frames from being near-duplicates of train frames (a val split
+    # stratified only by illumination can be temporally correlated with train,
+    # inflating val mAP while held-out generalization stays low).
+    buckets = {}
+    for stem, (img, lf, pos) in items.items():
+        im = cv2.imread(img)
+        if im is None:
+            print(f"warning: unreadable image, skipping: {img}")
+            continue
+        mod = modality_of(im)
+        day = time_bucket_of(stem)
+        buckets.setdefault((day, mod, pos), []).append((stem, img, lf, im))
+    split_of = {}
+    for (day, mod, pos), group in buckets.items():
+        rng.shuffle(group)
+        n_val = max(1, round(0.2 * len(group))) if len(group) >= 2 else 0
+        for i, (stem, img, lf, im) in enumerate(group):
+            split_of[stem] = "val" if i < n_val else "train"
+
+    # Write tiles in shuffled order so the on-disk train/val folders are not
+    # chronological (consecutive frames from the same capture burst would
+    # otherwise cluster together). The split assignment above is already
+    # day/modality/class-stratified; this only randomizes the write order.
+    order = list(items.items())
+    rng.shuffle(order)
+    for stem, (img, lf, pos) in order:
+        split = split_of[stem]
+        im = cv2.imread(img)
+        if im is None:
+            continue
+        for ti, (tile, rows) in enumerate(_tile_frame(im, lf)):
+            base = os.path.splitext(os.path.basename(img))[0]
+            name = f"{base}_t{ti}.jpg"
+            cv2.imwrite(os.path.join(OUT, split, "images", name), tile,
+                        [cv2.IMWRITE_JPEG_QUALITY, 85])
+            with open(os.path.join(OUT, split, "labels",
+                                   os.path.splitext(name)[0] + ".txt"), "w") as f:
+                for row in rows:
+                    f.write(row + "\n")
+            counts[split][0 if rows else 1] += 1
+
+    user = kaggle_user()
+    meta = {
+        "title": "Shrimp In-Domain (tank wide-shot, tiled)",
+        "id": f"{user}/shrimp-in-domain",
+        "version": 1,
+        "dataset_type": "dataset",
+        "keywords": ["yolo", "detection", "shrimp"],
+        "licenses": [{"name": "CC0-1.0"}],
+        "description": ("In-domain frames from the tank camera, cropped to the "
+                        "detection ROI and tiled exactly like the live tiler "
+                        "(6x1, 25% overlap) at the inference resolution. YOLO "
+                        "class 0 = red_shrimp; empty label file = negative tile "
+                        "(no shrimp)."),
+    }
+    # kaggle CLI requires the metadata file to be named dataset-metadata.json
+    with open(os.path.join(OUT, "dataset-metadata.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    t, v = counts["train"], counts["val"]
+    print(f"train: {t[0]} positive / {t[1]} negative   val: {v[0]} positive / {v[1]} negative")
+    assert counts["val"][0] >= 1 and counts["val"][1] >= 1, \
+        "val split must contain both classes"
+    return meta["id"], t, v
+
+
+def push(folder, meta_id, notes=None):
+    """Push to Kaggle. Existing dataset -> new version; otherwise create.
+    -r zip / --dir-mode zip: the CLI's default skips subdirectories entirely
+    (train/ and val/ are folders); Kaggle auto-extracts the zips on input.
+    NOTE: the CLI exits 0 even on "Dataset creation error", so the output
+    is checked explicitly."""
+    kaggle = KAGGLE if os.path.exists(KAGGLE) else "kaggle"
+    try:
+        st = subprocess.run([kaggle, "datasets", "status", meta_id],
+                            capture_output=True, text=True, timeout=120)
+        exists = st.returncode == 0 and "ready" in (st.stdout or "")
+    except (subprocess.SubprocessError, FileNotFoundError):
+        exists = False
+    if exists:
+        # NB: the subcommand is `datasets version` (no "create")
+        cmd = [kaggle, "datasets", "version", "-p", folder, "-r", "zip",
+               "-m", notes or f"new version of {os.path.basename(folder)}"]
+    else:
+        cmd = [kaggle, "datasets", "create", "-p", folder, "--dir-mode", "zip"]
+    print("pushing:", " ".join(cmd))
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        print(out)
+        if r.returncode == 0 and "Dataset creation error" not in out:
+            print(f"PUSHED to Kaggle: {meta_id}")
+        else:
+            print(f"push failed. Folder stays at {folder} — upload manually: "
+                  "kaggle.com -> dataset page -> Add File (or 'Create from "
+                  f"directory' for a fresh dataset) and pick {folder}")
+    except (subprocess.SubprocessError, FileNotFoundError) as e:
+        print(f"push failed ({e}). Folder stays at {folder} — upload manually.")
+    return meta_id
+
+
+def package_weights():
+    """Package the current deployed model as the weights dataset the v2 script
+    fine-tunes from (a Kaggle dataset containing best.pt)."""
+    src = os.path.join(ROOT, "shrimp_red_n.pt")
+    if not os.path.isfile(src):
+        print(f"no {src} to package")
+        return
+    os.makedirs(WEIGHTS_OUT, exist_ok=True)
+    shutil.copy(src, os.path.join(WEIGHTS_OUT, "best.pt"))
+    meta = {
+        "title": "Shrimp Weights (shrimp_red_n)",
+        "id": f"{kaggle_user()}/shrimp-weights-v1",
+        "version": 1,
+        "dataset_type": "dataset",
+        "keywords": ["yolo", "shrimp", "weights"],
+        "licenses": [{"name": "CC0-1.0"}],
+        "description": "Current fine-tuned YOLO11n shrimp weights (best.pt).",
+    }
+    with open(os.path.join(WEIGHTS_OUT, "dataset-metadata.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    print(f"weights packaged at {WEIGHTS_OUT}")
+    if "--push" in sys.argv:
+        push(WEIGHTS_OUT, meta["id"])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--carve-eval", action="store_true",
+                    help="hold out 10%% of labeled frames into shrimp_dataset/eval/ first")
+    ap.add_argument("--force-eval", action="store_true",
+                    help="with --carve-eval, clear and rebuild a stale eval/ set "
+                         "(e.g. a hand-carved all-dim one) instead of keeping it")
+    ap.add_argument("--push", action="store_true",
+                    help="push the dataset(s) to Kaggle with the kaggle CLI")
+    ap.add_argument("--weights", action="store_true",
+                    help="also package shrimp_red_n.pt as the v1-weights dataset")
+    args = ap.parse_args()
+
+    items = collect()
+    n_pos = sum(1 for *_, p in items.values() if p)
+    n_neg = len(items) - n_pos
+    print(f"labeled frames: {len(items)}  ({n_pos} positive, {n_neg} negative)")
+    if n_pos < MIN_POSITIVES:
+        print(f"REFUSING: only {n_pos} positive frames (< {MIN_POSITIVES}). "
+              "Keep labeling in the dashboard (Label Shrimp) until the shrimp is "
+              "visible in at least " + str(MIN_POSITIVES) + " frames — a retrain on "
+              "fewer will just learn the noise.")
+        return 1
+    if args.carve_eval:
+        carve_eval(items, force=args.force_eval)
+        n_pos = sum(1 for *_, p in items.values() if p)
+        if n_pos < MIN_POSITIVES:
+            print(f"REFUSING: only {n_pos} positives left after carving eval. "
+                  "Label more frames first.")
+            return 1
+    meta_id, t, v = build(items)
+    print(f"dataset folder ready: {OUT}")
+    if args.push:
+        notes = (f"iter2: {t[0] + t[1]} train / {v[0] + v[1]} val in-domain frames "
+                 f"({n_pos} pos, {len(items) - n_pos} neg, 2 days of captures)")
+        push(OUT, meta_id, notes=notes)
+    else:
+        print("next step:  kaggle datasets create -p shrimp_in_domain   (or rerun with --push)")
+    print("then in the Kaggle notebook: Add Input -> Datasets -> shrimp-in-domain + shrimp-weights-v1, "
+          "run train_shrimp_v2.py")
+    if args.weights:
+        package_weights()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
