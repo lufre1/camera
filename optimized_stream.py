@@ -47,8 +47,12 @@ _last_frame = None             # latest encoded frame for the shrimp worker;
                                # the worker NEVER infers on a stale frame
 _shrimp_last_update = None     # epoch seconds of last tiled inference
 shrimp_state = shrimp_tiled.new_state()  # motion gate + static-FP registry
-                               # (worker-owned; replaced with a fresh one when
-                               # the last viewer disconnects)
+                                # (worker-owned; replaced with a fresh one when
+                                # the last viewer disconnects)
+# --- Browser-overlay cache: the /shrimp_overlay.png route re-encodes only when
+# the boxes actually change, so a fast browser poll is a cheap cache hit. ---
+_shrimp_overlay_cache = {"key": None, "png": None}
+_shrimp_overlay_lock = Lock()
 # --- Phase 1.2: temporal hold (keep the box briefly through still/eating periods) ---
 # A resting/eating shrimp can sit below MOTION_THRESH for a pass or two, so
 # update() can return empty even though the shrimp is still in frame. Hold the
@@ -72,16 +76,20 @@ LABEL_RAW_DIR = os.path.join(LABEL_ROOT, "raw")
 LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
 
 # --- Eval-split viewer (old/new model predictions vs ground truth) ---
-# Held-out eval set (never enters training). The "old" model is the currently
-# deployed one (already loaded for the live stream); the "new" model is the
-# latest kernel output. NEW_MODEL_PATH is configurable — point it at any .pt
-# (e.g. /tmp/opencode/kaggle_out_latest/best.pt after an auto-deploy run).
+# Held-out eval set (never enters training). "new" = the latest model (the
+# currently deployed one); "old" = the second-most-recent model, so the viewer
+# is a before/after comparison of the two most recent fine-tunes. Both are
+# loaded from their own paths (NOT the live-stream model) so the labels stay
+# correct even though the live stream runs the "new" weights.
+_REPO = os.path.dirname(os.path.abspath(__file__))
 EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
-OLD_MODEL_PATH = "shrimp_red_n.pt"
-NEW_MODEL_PATH = "/tmp/opencode/kaggle_out_latest/best.pt"
+NEW_MODEL_PATH = "shrimp_red_n.pt"   # latest (deployed) model
+OLD_MODEL_PATH = os.path.join(_REPO, "shrimp_weights_v1", "best.pt")  # 2nd-most-recent
 _new_model = None          # lazily loaded YOLO for the "new" layer
 _new_model_lock = Lock()
+_old_model = None          # lazily loaded YOLO for the "old" layer
+_old_model_lock = Lock()
 
 # --- In-service frame collection (watching-only: zero extra camera wakes) ---
 COLLECT_ENABLED = True
@@ -184,12 +192,17 @@ max_mode = max(modes, key=lambda mode: mode["size"])
 print(f"Using Max Resolution: {max_mode['size']}")
 
 # Configure camera
-video_config = picam2.create_video_configuration(main={'size': (2560, 1440)})
+STREAM_W, STREAM_H = 2560, 1440
+video_config = picam2.create_video_configuration(main={'size': (STREAM_W, STREAM_H)})
 picam2.configure(video_config)
 # Set Default Hardware Controls
 picam2.set_controls({
     "NoiseReductionMode": 1,  # Fast
-    "FrameRate": 30,          # Smooth video
+    "FrameRate": 15,          # (2026-09-29: 30 -> 15 fps) the shrimp is slow-moving;
+                              # halving the frame rate roughly halves the camera
+                              # encode CPU, freeing a core for the detection worker
+                              # so the box updates snappier. 15 fps is still smooth
+                              # enough for a tank.
     "AfMode": 2               # Continuous Autofocus
 })
 encoder = MJPEGEncoder()
@@ -304,26 +317,13 @@ def genFrames(sock=None):
             # --- AI INFERENCE LOGIC ---
             if ai_enabled:
                 if SHRIMP_TILED_ENABLED and current_model_name == SHRIMP_MODEL:
-                    # Shrimp model: feed the worker the latest frame, then draw the
-                    # cached tiled detections (no per-frame blocking inference).
-                    # The worker runs at ~2 s cadence; when there are no boxes to
-                    # draw we pass the raw frame through untouched (no decode /
-                    # re-encode), so the stream stays smooth and CPU-light between
-                    # detections.
+                    # Shrimp model: feed the worker the latest frame and stream the
+                    # RAW hardware-encoded JPEG. Boxes are drawn by the browser as a
+                    # transparent PNG overlay (/shrimp_overlay.png), so the stream
+                    # never decodes/re-encodes a full frame — it stays smooth and
+                    # CPU-light, and the detection worker gets the CPU it needs.
                     _last_frame = frame_bytes
-                    with _shrimp_dets_lock:
-                        dets = list(_shrimp_dets)
-                    if dets:
-                        img = cv2.imdecode(np.frombuffer(frame_bytes, np.uint8),
-                                           cv2.IMREAD_COLOR)
-                        if img is not None:
-                            annotated_img = shrimp_tiled.annotate(img, dets)
-                            _, buffer = cv2.imencode('.jpg', annotated_img)
-                            final_frame = buffer.tobytes()
-                        else:
-                            final_frame = frame_bytes
-                    else:
-                        final_frame = frame_bytes
+                    final_frame = frame_bytes
                 else:
                     nparr = np.frombuffer(frame_bytes, np.uint8)
                     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -433,7 +433,20 @@ HTML_PAGE = """
         </div>
     </div>
     <br>
-    <img src="/video_feed" width="800" style="border: 3px solid #333; border-radius: 8px; max-width: 100%;">
+    <div id="streamStage" style="position: relative; max-width: 800px; border: 3px solid #333; border-radius: 8px; overflow: hidden;">
+        <img src="/video_feed" id="streamFrame" style="display: block; width: 100%; height: auto;">
+        <img id="shrimpOverlay" src="/shrimp_overlay.png" style="position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;">
+    </div>
+
+    <script>
+        // Poll the transparent box overlay (server re-encodes only when boxes
+        // change) and stack it over the raw stream. ~700 ms keeps the box snappy
+        // without hammering the Pi.
+        (function pollOverlay() {
+            const ov = document.getElementById('shrimpOverlay');
+            if (!ov) return;
+            setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 700);
+        })();
 
     <script>
         function toggleAI() {
@@ -562,7 +575,15 @@ CAM_HTML_PAGE = """
             <a href="/">🏠 Dashboard</a> <span>/ Live Cam</span>
         </div>
         <img src="/video_feed" alt="Live Stream">
+        <img id="shrimpOverlay" src="/shrimp_overlay.png" style="position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;">
     </div>
+    <script>
+        (function pollOverlay() {
+            const ov = document.getElementById('shrimpOverlay');
+            if (!ov) return;
+            setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 700);
+        })();
+    </script>
 </body>
 </html>
 """
@@ -1068,13 +1089,32 @@ function syncLayers() {
         layers[k].style.display = chk[k].checked ? 'block' : 'none';
     }
 }
-function loadFrame() {
+let blobUrls = {};
+async function loadFrame() {
     const name = frames[idx];
     document.getElementById('status').innerText =
         (idx + 1) + ' / ' + frames.length + '  —  ' + name;
     img.src = '/eval/frame/' + encodeURIComponent(name) + '?t=' + Date.now();
+    const errors = [];
     for (const k of ['old', 'new', 'gt']) {
-        layers[k].src = '/eval/annotated/' + encodeURIComponent(name) + '/' + k + '.png?t=' + Date.now();
+        if (blobUrls[k]) { URL.revokeObjectURL(blobUrls[k]); blobUrls[k] = null; }
+        const url = '/eval/annotated/' + encodeURIComponent(name) + '/' + k + '.png?t=' + Date.now();
+        try {
+            const res = await fetch(url);
+            if (res.ok) {
+                blobUrls[k] = URL.createObjectURL(await res.blob());
+                layers[k].src = blobUrls[k];
+            } else {
+                layers[k].removeAttribute('src');
+                errors.push(k + ': ' + (await res.text()).trim());
+            }
+        } catch (e) {
+            layers[k].removeAttribute('src');
+            errors.push(k + ': ' + e);
+        }
+    }
+    if (errors.length) {
+        document.getElementById('status').innerText += '   ⚠ ' + errors.join(' | ');
     }
 }
 async function init() {
@@ -1137,11 +1177,15 @@ def _get_new_model():
 
 
 def _get_old_model():
-    """Return the deployed model for the 'old' layer. Prefers the live-stream
-    `model` global (already loaded) but falls back to a lazy load if AI is off."""
-    if model is not None:
-        return model
-    return YOLO(OLD_MODEL_PATH)
+    """Lazily load and cache the 'old' (second-most-recent) model (thread-safe).
+    Loaded from OLD_MODEL_PATH, not the live-stream model, so the 'old' layer
+    always shows the previous model even though the live stream runs 'new'."""
+    global _old_model
+    if _old_model is None:
+        with _old_model_lock:
+            if _old_model is None:
+                _old_model = YOLO(OLD_MODEL_PATH)
+    return _old_model
 
 
 @app.route('/eval')
@@ -1167,7 +1211,7 @@ def eval_frame(name):
 @app.route('/eval/annotated/<name>/<layer>.png')
 def eval_annotated(name, layer):
     """Return a transparent PNG overlay of boxes for one layer:
-    old=red (deployed model), new=green (NEW_MODEL_PATH), gt=blue (labels)."""
+    old=red (second-most-recent model), new=green (latest model), gt=blue (labels)."""
     if "/" in name or "\\" in name or name.startswith("."):
         return "bad name", 400
     if layer not in ("old", "new", "gt"):
@@ -1407,6 +1451,36 @@ def shrimp_dets():
             "hold_ttl_s": SHRIMP_HOLD_TTL_S,
         },
     })
+
+@app.route('/shrimp_overlay.png')
+def shrimp_overlay():
+    """Transparent PNG of the current shrimp boxes at native stream resolution.
+    The dashboard stacks this over the raw /video_feed so the stream never
+    re-encodes a full frame. Boxes are in full-frame (STREAM_W x STREAM_H)
+    pixels, so the overlay is built at that size and the browser scales it to
+    match the (same-size) video frame. Re-encoded only when the boxes change.
+    Only shows boxes when the shrimp detector is actually active (matches the
+    old genFrames behavior of drawing nothing when AI is off / non-shrimp model)."""
+    active = (SHRIMP_TILED_ENABLED and ai_enabled
+              and current_model_name == SHRIMP_MODEL)
+    with _shrimp_dets_lock:
+        dets = list(_shrimp_dets) if active else []
+    # Key on the rounded boxes (not conf, which jitters every pass) so a still
+    # shrimp is a cache hit across polls.
+    key = tuple((int(d[2]), int(d[3]), int(d[4]), int(d[5])) for d in dets)
+    with _shrimp_overlay_lock:
+        if _shrimp_overlay_cache["key"] != key:
+            boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
+            base = np.zeros((STREAM_H, STREAM_W, 3), dtype=np.uint8)
+            overlay = shrimp_tiled.annotate_boxes(
+                base, boxes, (0, 0, 255), label_prefix="", transparent=True)
+            ok, buf = cv2.imencode(".png", overlay)
+            _shrimp_overlay_cache["key"] = key
+            _shrimp_overlay_cache["png"] = buf.tobytes() if ok else None
+        png = _shrimp_overlay_cache["png"]
+    if png is None:
+        return "encode failed", 500
+    return Response(png, mimetype="image/png")
 
 @app.route('/compare')
 def compare_page():

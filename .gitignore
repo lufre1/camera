@@ -20,6 +20,7 @@ live_capture.jpg
 validation_*.jpg
 
 # Dataset images (labels are committed, images are regenerable)
+shrimp_dataset
 shrimp_dataset/raw/
 shrimp_dataset/eval/images/
 shrimp_dataset/review/

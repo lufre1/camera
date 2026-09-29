@@ -215,13 +215,25 @@ def _tile_frame(img, label_path):
 def build(items):
     # Clear any stale output from a previous build so the dataset contains only
     # the freshly generated tiles (old full-frame/downscaled files would
-    # otherwise pollute the pushed dataset with mixed resolutions).
+    # otherwise pollute the pushed dataset with mixed resolutions). Also remove
+    # any orphaned top-level dirs build() does not produce (e.g. a stale
+    # negatives/ from an older run) so the packaged folder is exactly
+    # train/ + val/ + dataset-metadata.json.
     for split in ("train", "val"):
         for kind in ("images", "labels"):
             d = os.path.join(OUT, split, kind)
             if os.path.isdir(d):
                 shutil.rmtree(d)
             os.makedirs(d, exist_ok=True)
+    if os.path.isdir(OUT):
+        for name in os.listdir(OUT):
+            if name in ("train", "val", "dataset-metadata.json"):
+                continue
+            p = os.path.join(OUT, name)
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+            elif os.path.isfile(p):
+                os.remove(p)
     counts = {"train": [0, 0], "val": [0, 0]}  # [positive, negative]
     rng = random.Random(SEED + 1)
 

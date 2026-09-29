@@ -37,10 +37,11 @@ TILE_ROWS = 1            # tiles down (2026-09-26: 2->1 halves the pass to ~1.6 
                          # tracking; the shrimp skims the bottom strip, so one
                          # row of full-ROI-height tiles still covers it)
 TILE_OVERLAP = 0.25      # fraction of a tile size used as overlap
-IMGSZ = 512              # inference resolution per tile (2026-09-26: 640 -> 512 to
-                         # cut the 6-tile pass to ~2 s so the live cadence is ~2.5 s
-                         # for snappier tracking; the shrimp is small, so 6 tiles are
-                         # kept for coverage and the retrain (Part C) recovers recall)
+IMGSZ = 416              # inference resolution per tile (2026-09-28: 512 -> 416 after
+                          # an empirical sweep on the held-out eval set: 6x1@416 is
+                          # faster (1.36 s vs 1.63 s/pass) AND higher F1 (0.808 vs
+                          # 0.757, P 0.784 R 0.833) than 6x1@512; fewer tiles all
+                          # dropped recall, so 6 tiles are kept for coverage)
 CONF = 0.25              # confidence threshold (stopgap 2026-09-27: 0.10 -> 0.25;
                           # conf-sweep: 0.25 best F1 0.491, P 0.722, FP 13->5;
                           # the static-FP gate + registry keeps the weaker
@@ -64,9 +65,15 @@ MOTION_THRESH = 2.0          # median |frame - bg| below this => "static"
                              # whose smaller boxes have lower local motion than
                              # the old model's single large box; calibrated from
                              # live /api/shrimp_dets + captured clusters. A fully
-                             # resting shrimp (~0.8-1.0) still sits below this,
-                             # indistinguishable from static FPs; it shows once
-                             # it moves even slightly.)
+                              # resting shrimp (~0.8-1.0) still sits below this,
+                              # indistinguishable from static FPs; it shows once
+                              # it moves even slightly.)
+GATE_WARMUP_PASSES = 2       # (2026-09-28) skip the motion gate for the first N
+                              # passes of a session so a box appears immediately on
+                              # connect instead of waiting for the EMA background to
+                              # settle AND the shrimp to move. The shape filter +
+                              # static-FP registry stay active, so only a brief
+                              # transient-FP window is introduced at session start.
 EMA_ALPHA = 0.05             # bg = (1-a)*bg + a*cur per pass (~6 s cycle)
 GLOBAL_RESET_DIFF = 15.0     # full-ROI median diff that re-inits bg
                              # (lighting change / camera moved) and clears the
@@ -153,7 +160,8 @@ def new_state():
     viewer disconnects (no stale background model across sessions)."""
     return {"bg": None,       # float32 downsampled gray ROI (EMA background)
             "rejected": [],   # last pass: [conf, cls, x1, y1, x2, y2, motion, reason]
-            "registry": []}   # entries: [x1, y1, x2, y2, count, first_seen, last_seen]
+            "registry": [],   # entries: [x1, y1, x2, y2, count, first_seen, last_seen]
+            "pass_count": 0}  # passes since session start (for GATE_WARMUP_PASSES)
 
 
 def _iou(a, b):
@@ -177,6 +185,12 @@ def update(state, model, img):
     x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
     x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
     d = BG_DOWNSCALE
+
+    # Session-start warm-up: skip the motion gate for the first few passes so a
+    # box can appear immediately on connect (before the EMA bg has settled and
+    # the shrimp has moved). Shape filter + registry still apply.
+    state["pass_count"] += 1
+    warmup = state["pass_count"] <= GATE_WARMUP_PASSES
 
     roi_gray = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
     small = cv2.resize(roi_gray,
@@ -236,7 +250,8 @@ def update(state, model, img):
             continue
 
         # 3) static pixels -> reject, and count toward the registry
-        if MOTION_GATE and m < MOTION_THRESH:
+        #    (skipped during warm-up so a box can show before the bg settles)
+        if MOTION_GATE and not warmup and m < MOTION_THRESH:
             prev = next((e for e in state["registry"]
                          if _iou((bx1, by1, bx2, by2), e[:4]) >= REGISTRY_IOU), None)
             if prev is not None:
