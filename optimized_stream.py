@@ -27,17 +27,22 @@ api = Api(app)
 
 # --- AI STATE VARIABLES ---
 ai_enabled = False
-current_model_name = "shrimp_red_n.pt"   # default model (2026-09-27: the fine-tuned
-                                         # shrimp model is now the default)
+current_model_name = "shrimp_red_8x1.pt"  # default model (2026-09-29: the 8x1@416
+                                          # fine-tune is now the live default)
 print(f"Loading initial YOLO model: {current_model_name}...")
 model = None  # YOLO(current_model_name)
 model_lock = Lock()  
 
 # --- Phase 1: shrimp tiled-detection state (see shrimp_tiled.py) ---
-SHRIMP_MODEL = "shrimp_red_n.pt"
+SHRIMP_MODEL = "shrimp_red_8x1.pt"
+# Any model with a tiling profile in shrimp_tiled.MODEL_CONFIGS is a shrimp
+# model: the tiled worker + overlay run for it, and set_config() picks the
+# matching tiling layout. Kept as a set so adding a new shrimp model (e.g.
+# shrimp_red_8x1.pt) automatically activates the shrimp pipeline for it.
+SHRIMP_MODELS = set(shrimp_tiled.MODEL_CONFIGS.keys())
 SHRIMP_TILED_ENABLED = True
 SHRIMP_DETECT_INTERVAL = 0.0   # no sleep between passes (continuous inference);
-                                # cycle ~= pass time (~1.6 s with 6 tiles on the Pi)
+                                # cycle ~= pass time (~1.9 s with 8 tiles on the Pi)
                                 # for the snappiest tracking. 2026-09-27: 0.5 -> 0.0
                                 # (2026-09-26: 4.0 -> 0.5).
 _shrimp_dets = []              # latest detections: [[conf, cls, x1, y1, x2, y2], ...]
@@ -49,22 +54,21 @@ _shrimp_last_update = None     # epoch seconds of last tiled inference
 shrimp_state = shrimp_tiled.new_state()  # motion gate + static-FP registry
                                 # (worker-owned; replaced with a fresh one when
                                 # the last viewer disconnects)
+shrimp_track = shrimp_tiled.new_track_state()  # temporal tracker (Phase 1.4);
+                                # worker-owned, reset with shrimp_state on the
+                                # last viewer disconnect
 # --- Browser-overlay cache: the /shrimp_overlay.png route re-encodes only when
 # the boxes actually change, so a fast browser poll is a cheap cache hit. ---
 _shrimp_overlay_cache = {"key": None, "png": None}
 _shrimp_overlay_lock = Lock()
 # --- Phase 1.2: temporal hold (keep the box briefly through still/eating periods) ---
 # A resting/eating shrimp can sit below MOTION_THRESH for a pass or two, so
-# update() can return empty even though the shrimp is still in frame. Hold the
-# last non-empty detections for SHRIMP_HOLD_TTL_S after the last successful
-# detection, then clear. Any new detection replaces the box immediately, so a
-# moving shrimp tracks in near real time and a stale box vanishes as soon as
-# the worker next runs.
-SHRIMP_HOLD_TTL_S = 2.5   # hold the box through a full worker pass (~1.6-2 s) so
-                          # it doesn't flicker out between inferences; a new
-                          # detection replaces it immediately, so tracking stays
-                          # near real time (2026-09-28: 1.0 -> 2.5 to match the
-                          # ~2 s AI cadence target).
+# update() can return empty even though the shrimp is still in frame. The
+# Phase 1.4 tracker (shrimp_tiled.track_update) now owns this hold per-track
+# (TRACK_HOLD_PASSES). SHRIMP_HOLD_TTL_S is kept only as a reported config
+# value for the /api/shrimp_dets debug endpoint.
+SHRIMP_HOLD_TTL_S = 2.5   # (legacy hold window, superseded by the tracker;
+                          # reported in /api/shrimp_dets config for reference)
 _shrimp_last_detection = None  # epoch seconds of last non-empty detection
 
 # --- Label shrimp dataset (Phase B: in-domain labels for the retrain) ---
@@ -84,8 +88,8 @@ LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
 _REPO = os.path.dirname(os.path.abspath(__file__))
 EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
-NEW_MODEL_PATH = "shrimp_red_n.pt"   # latest (deployed) model
-OLD_MODEL_PATH = os.path.join(_REPO, "shrimp_weights_v1", "best.pt")  # 2nd-most-recent
+NEW_MODEL_PATH = "shrimp_red_8x1.pt"   # latest (deployed) model
+OLD_MODEL_PATH = "shrimp_red_n.pt"     # 2nd-most-recent (legacy 6x1@512)
 _new_model = None          # lazily loaded YOLO for the "new" layer
 _new_model_lock = Lock()
 _old_model = None          # lazily loaded YOLO for the "old" layer
@@ -123,14 +127,14 @@ def _shrimp_worker():
     Runs ONLY while a viewer is connected (viewer_count > 0): without this gate
     the worker inferred on the stale frame 24/7 and burned ~1 CPU core even
     with nobody watching."""
-    global _shrimp_dets, _shrimp_last_update, _shrimp_last_detection
+    global _shrimp_dets, _shrimp_last_update
     while True:
         time.sleep(SHRIMP_DETECT_INTERVAL)
         try:
             with lock:
                 viewers = viewer_count
             if not (SHRIMP_TILED_ENABLED and ai_enabled
-                    and current_model_name == SHRIMP_MODEL and viewers > 0):
+                    and current_model_name in SHRIMP_MODELS and viewers > 0):
                 time.sleep(0.2)
                 continue
             fb = _last_frame
@@ -142,17 +146,28 @@ def _shrimp_worker():
             with model_lock:
                 if model is None:
                     continue
-                dets = shrimp_tiled.update(shrimp_state, model, img)
+                # Ensure the tiling matches the active model's training layout
+                # (per-model config in shrimp_tiled.MODEL_CONFIGS).
+                shrimp_tiled.set_config(current_model_name)
+                # Publish partial boxes as each tile's results land, so the
+                # overlay shows a shrimp as soon as the first tiles that see it
+                # finish — instead of waiting for the whole 8-tile pass. The
+                # authoritative gated+tracked result below replaces these.
+                def _publish_partial(partial):
+                    with _shrimp_dets_lock:
+                        _shrimp_dets = partial
+                        _shrimp_last_update = time.time()
+                dets = shrimp_tiled.update(shrimp_state, model, img,
+                                           track_state=shrimp_track,
+                                           on_tile=_publish_partial)
+                # Phase 1.4: temporal tracking on top of the gated output. The
+                # tracker holds a track through a few empty passes (so a resting
+                # shrimp that momentarily fails the motion gate stays visible)
+                # and drops it once it is genuinely gone — replacing the old
+                # crude SHRIMP_HOLD_TTL_S timer.
+                dets = shrimp_tiled.track_update(shrimp_track, dets)
             with _shrimp_dets_lock:
-                if dets:
-                    _shrimp_dets = dets
-                    _shrimp_last_detection = time.time()
-                elif _shrimp_dets and _shrimp_last_detection is not None \
-                        and time.time() - _shrimp_last_detection > SHRIMP_HOLD_TTL_S:
-                    # Temporal hold expired: the shrimp has been gone for more
-                    # than SHRIMP_HOLD_TTL_S, so clear the stale box.
-                    _shrimp_dets = []
-                    _shrimp_last_detection = None
+                _shrimp_dets = dets
                 _shrimp_last_update = time.time()
             # Collection happens after releasing model_lock, outside all locks.
             if COLLECT_ENABLED:
@@ -217,22 +232,68 @@ KEEPALIVE_S = 10
 _stop_timer = None
 
 def start_camera():
+    """Start the camera stream, retrying on the transient 'Broken pipe' restart
+    race. picamera2 can fail to restart right after a stop (the sensor/ISP
+    pipeline needs a moment to reset); without retry the camera stays stopped
+    and every viewer gets a 200 with no frames. Retry a few times, then do a
+    full pipeline re-init if it still won't start."""
     global picam2, _stop_timer
     if _stop_timer is not None:
         _stop_timer.cancel()
         _stop_timer = None
-    if not picam2.started:
-        print("Starting camera stream...", flush=True)
+    if picam2.started:
+        return
+    print("Starting camera stream...", flush=True)
+    for attempt in range(1, 4):
+        try:
+            picam2.start_encoder(encoder)
+            picam2.start()
+            print("Camera stream started.", flush=True)
+            return
+        except Exception as e:
+            print(f"Camera start attempt {attempt} failed: {e}", flush=True)
+            # Tear down whatever partially started so the next attempt is clean.
+            try:
+                picam2.stop_encoder()
+            except Exception:
+                pass
+            try:
+                picam2.stop()
+            except Exception:
+                pass
+            time.sleep(1.0)
+    # Persistent failure: re-init the whole pipeline (encoder + config) once.
+    print("Camera start failed repeatedly; re-initializing pipeline...", flush=True)
+    try:
+        picam2.stop_encoder()
+    except Exception:
+        pass
+    try:
+        picam2.stop()
+    except Exception:
+        pass
+    try:
+        encoder.output = FileOutput(output)
         picam2.start_encoder(encoder)
         picam2.start()
+        print("Camera stream started after re-init.", flush=True)
+    except Exception as e:
+        print(f"Camera re-init failed: {e}", flush=True)
+        raise
 
 def stop_camera():
     global picam2, _stop_timer
     _stop_timer = None
     if picam2.started:
         print("Stopping camera stream (no viewers)...", flush=True)
-        picam2.stop_encoder()
-        picam2.stop()
+        try:
+            picam2.stop_encoder()
+        except Exception as e:
+            print(f"stop_encoder error: {e}", flush=True)
+        try:
+            picam2.stop()
+        except Exception as e:
+            print(f"stop error: {e}", flush=True)
 
 def _schedule_camera_stop():
     """Defer stop_camera() by KEEPALIVE_S so brief browser reconnects are absorbed."""
@@ -264,7 +325,7 @@ def _client_gone(sock) -> bool:
         return True           # reset/closed: treat as gone
 
 def genFrames(sock=None):
-    global viewer_count, ai_enabled, model, _last_frame, _shrimp_dets, shrimp_state
+    global viewer_count, ai_enabled, model, _last_frame, _shrimp_dets, shrimp_state, shrimp_track
 
     with lock:
         viewer_count += 1  
@@ -316,7 +377,7 @@ def genFrames(sock=None):
 
             # --- AI INFERENCE LOGIC ---
             if ai_enabled:
-                if SHRIMP_TILED_ENABLED and current_model_name == SHRIMP_MODEL:
+                if SHRIMP_TILED_ENABLED and current_model_name in SHRIMP_MODELS:
                     # Shrimp model: feed the worker the latest frame and stream the
                     # RAW hardware-encoded JPEG. Boxes are drawn by the browser as a
                     # transparent PNG overlay (/shrimp_overlay.png), so the stream
@@ -358,6 +419,7 @@ def genFrames(sock=None):
                 _shrimp_dets = []
                 _shrimp_last_detection = None
             shrimp_state = shrimp_tiled.new_state()
+            shrimp_track = shrimp_tiled.new_track_state()
             _schedule_camera_stop()  
 
 # --- MAIN DASHBOARD HTML ---
@@ -401,14 +463,20 @@ HTML_PAGE = """
                     <option value="yolo11n.pt">Nano (Fastest, Recommended)</option>
                     <option value="yolo11s.pt">Small (Slower)</option>
                     <option value="yolo11m.pt">Medium (Very Slow)</option>
-                    <option value="shrimp_red_n.pt" selected>Shrimp (Red/Dwarf, Fine-tuned)</option>
+                    <option value="shrimp_red_n.pt">Shrimp (Red/Dwarf, Fine-tuned)</option>
+                    <option value="shrimp_red_8x1.pt" selected>Shrimp 8x1 (Fine-tuned, 8 tiles)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
             </div>
             <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
             <a href="/label" class="full-screen-btn" style="background-color:#6f42c1;">🦐 Label Shrimp Dataset</a>
+            <a href="/label" id="btnLabelClip" class="full-screen-btn" style="background-color:#20c997;">🎬 Label Clip (temporal eval)</a>
             <a href="/eval" class="full-screen-btn" style="background-color:#17a2b8;">🧪 Eval Split (old/new/GT)</a>
+            <a href="/compare" class="full-screen-btn" style="background-color:#e83e8c;">🧪 CONF Comparison</a>
+            <a href="/api/shrimp_dets" target="_blank" class="full-screen-btn" style="background-color:#6c757d;">🔍 Detection Debug (JSON)</a>
+            <button onclick="captureFrame()" style="margin-top:15px; display:block; width:100%;">📸 Capture Frame</button>
+            <span id="capture_result" style="font-size:0.8em; color:#555; display:block; margin-top:4px;"></span>
         </div>
 
         <div class="controls">
@@ -431,6 +499,22 @@ HTML_PAGE = """
                 <span class="stat-label">Temp</span><span class="stat-value" id="stat_temp">–</span>
             </div>
         </div>
+
+        <div class="controls">
+            <h3>Shrimp Detection</h3>
+            <div class="stat-row">
+                <span class="stat-label">Active</span><span class="stat-value" id="sd_active">–</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Detections</span><span class="stat-value" id="sd_count">–</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Last update</span><span class="stat-value" id="sd_last">–</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Config</span><span class="stat-sub" id="sd_cfg"></span>
+            </div>
+        </div>
     </div>
     <br>
     <div id="streamStage" style="position: relative; max-width: 800px; border: 3px solid #333; border-radius: 8px; overflow: hidden;">
@@ -447,16 +531,37 @@ HTML_PAGE = """
             if (!ov) return;
             setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 700);
         })();
+    </script>
 
     <script>
-        function toggleAI() {
-            fetch('/api/toggle_ai', { method: 'POST' })
-            .then(response => response.json())
-            .then(data => {
-                const statusSpan = document.getElementById('ai_status');
-                statusSpan.innerText = data.ai_enabled ? "ON" : "OFF";
-                statusSpan.style.color = data.ai_enabled ? "green" : "red";
-            });
+        function setAIState(span, on) {
+            span.dataset.on = on ? 'true' : 'false';
+            span.innerText = on ? 'ON' : 'OFF';
+            span.style.color = on ? 'green' : 'red';
+        }
+
+        async function syncAIState(span) {
+            try {
+                const r = await fetch('/api/ai_status');
+                const d = await r.json();
+                setAIState(span, !!d.ai_enabled);
+            } catch (e) {
+                // Server unreachable; leave the label as-is
+            }
+        }
+
+        async function toggleAI() {
+            const statusSpan = document.getElementById('ai_status');
+            // Optimistic flip: respond immediately, then reconcile with the server
+            setAIState(statusSpan, statusSpan.dataset.on !== 'true');
+            try {
+                const r = await fetch('/api/toggle_ai', { method: 'POST' });
+                const d = await r.json();
+                setAIState(statusSpan, !!d.ai_enabled);
+            } catch (e) {
+                // Request failed; reconcile back to the true server state
+                await syncAIState(statusSpan);
+            }
         }
 
         function switchModel() {
@@ -534,9 +639,63 @@ HTML_PAGE = """
             }
         }
 
+        async function captureFrame() {
+            const el = document.getElementById('capture_result');
+            el.innerText = 'Capturing...';
+            try {
+                const r = await fetch('/capture');
+                const d = await r.json();
+                if (d.status === 'success') {
+                    el.innerText = 'Saved ' + d.filename + ' (brightness ' + d.brightness + ')';
+                } else if (d.status === 'skipped') {
+                    el.innerText = 'Skipped: ' + d.message;
+                } else {
+                    el.innerText = 'Error: ' + d.message;
+                }
+            } catch (e) {
+                el.innerText = 'Capture failed';
+            }
+        }
+
+        async function refreshShrimp() {
+            try {
+                const r = await fetch('/api/shrimp_dets');
+                const d = await r.json();
+                document.getElementById('sd_active').innerText = d.active ? 'ON' : 'OFF';
+                document.getElementById('sd_count').innerText = d.count;
+                document.getElementById('sd_last').innerText =
+                    d.last_update ? new Date(d.last_update * 1000).toLocaleTimeString() : '–';
+                document.getElementById('sd_cfg').innerText =
+                    'conf ' + d.config.conf + ' / imgsz ' + d.config.imgsz +
+                    ' / tiles ' + d.config.tiles.join('x');
+            } catch (e) {
+                // Server temporarily unreachable; next tick retries
+            }
+        }
+
         document.addEventListener('DOMContentLoaded', function() {
             refreshStats();
             setInterval(refreshStats, 3000);
+            syncAIState(document.getElementById('ai_status'));
+            refreshShrimp();
+            setInterval(refreshShrimp, 3000);
+            const btnClip = document.getElementById('btnLabelClip');
+            if (btnClip) {
+                btnClip.addEventListener('click', async (e) => {
+                    e.preventDefault();
+                    try {
+                        const d = await (await fetch('/api/label/clips')).json();
+                        const clips = d.clips || [];
+                        if (clips.length) {
+                            window.location = '/label?clip=' + encodeURIComponent(clips[0]);
+                        } else {
+                            window.location = '/label';
+                        }
+                    } catch (err) {
+                        window.location = '/label';
+                    }
+                });
+            }
         });
     </script>
 </body>
@@ -607,6 +766,7 @@ LABEL_PAGE = """
         .warn { background: #6c757d; color: white; }
         .danger { background: #dc3545; color: white; }
         .size { background: #343a46; color: #fff; }
+        .nav { background: #343a46; color: #fff; }
         .preset.active { outline: 3px solid #ffc107; }
         #stage { position: relative; display: inline-block; max-width: 100%; }
         #frame { display: block; width: 100%; height: auto; border: 2px solid #444; border-radius: 6px; }
@@ -626,6 +786,16 @@ LABEL_PAGE = """
         <span id="status">loading…</span>
     </div>
     <div class="bar">
+        <label for="clipSel" style="font-size:13px;color:#9aa">Label set:</label>
+        <select id="clipSel" style="padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+            <option value="">Default (in-domain raw)</option>
+        </select>
+        <button class="size" id="btnReload">↻ Reload</button>
+        <button class="size" id="btnMode" style="background:#6f42c1;color:#fff;">Review labeled</button>
+    </div>
+    <div class="bar">
+        <button class="nav" id="btnPrev">← Prev</button>
+        <button class="nav" id="btnNext">Next →</button>
         <button class="primary" id="btnSave">💾 Save (Enter)</button>
         <button class="warn" id="btnSkip">⏭ Skip — no shrimp (S)</button>
         <button class="warn" id="btnUndo">↩ Undo (U)</button>
@@ -647,7 +817,8 @@ LABEL_PAGE = """
     <p id="hint">
         Click the shrimp to drop a box of the chosen size (point mode) · click-drag to draw an exact
         rectangle · click a box's × to delete just that one · <kbd>U</kbd> undo · <kbd>C</kbd> clear ·
-        <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save
+        <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save · <kbd>←</kbd>/<kbd>→</kbd> prev/next ·
+        "Review labeled" to correct already-labeled frames
     </p>
     <div id="done" style="display:none">
         <h3>Queue empty 🎉</h3>
@@ -657,10 +828,13 @@ LABEL_PAGE = """
         fine-tune (see handoff notes in the repo).</p>
     </div>
 <script>
-let queue = [];      // unlabeled frame names
+let queue = [];      // current list: unlabeled (label mode) or labeled (review mode)
+let idx = 0;         // current position within queue
+let mode = 'label';  // 'label' (unlabeled queue) or 'review' (labeled frames)
 let current = null;  // frame name being labeled
 let boxes = [];      // [{x1,y1,x2,y2}] in FULL-frame pixels
 let sizeW = 200, sizeH = 110;   // point-mode box size (full-frame px)
+let clip = '{{ initial_clip }}';       // active clip name ('' = default in-domain set)
 const DRAG_THRESH = 8;          // display px before a press becomes a drag
 
 const img = document.getElementById('frame');
@@ -751,16 +925,20 @@ function addBox(x1, y1, x2, y2) {
 }
 
 async function loadQueue() {
-    const d = await (await fetch('/api/label/frames')).json();
+    const q = clip ? '?clip=' + encodeURIComponent(clip) : '';
+    const d = await (await fetch('/api/label/frames' + q + (q ? '&' : '?') + 'mode=' + mode)).json();
     queue = d.frames;
+    idx = 0;
     updateStatus(d);
-    if (queue.length) loadFrame(queue[0]);
+    if (queue.length) loadFrameAt(0);
     else showDone(d);
 }
 function updateStatus(d) {
     const el = document.getElementById('status');
-    if (current) el.innerText = current + '  —  ' +
+    const pos = queue.length ? (' — ' + (idx + 1) + ' / ' + queue.length) : '';
+    if (current) el.innerText = current + pos + '  —  ' +
         d.labeled + ' labeled · ' + d.skipped + ' skipped · ' + queue.length + ' remaining';
+    else el.innerText = 'loading…';
     const total = d.total || 1;
     document.getElementById('progressBar').style.width =
         (100 * (d.labeled + d.skipped) / total) + '%';
@@ -769,16 +947,39 @@ function updateStatus(d) {
 function showDone(d) {
     document.getElementById('stage').style.display = 'none';
     document.getElementById('done').style.display = 'block';
-    document.getElementById('doneStats').innerText =
-        'Dataset complete: ' + d.labeled + ' frames with shrimp, ' + d.skipped + ' negatives.';
+    if (mode === 'review') {
+        document.getElementById('doneStats').innerText =
+            'No labeled frames to review in this set.';
+    } else {
+        document.getElementById('doneStats').innerText =
+            'Dataset complete: ' + d.labeled + ' frames with shrimp, ' + d.skipped + ' negatives.';
+    }
+}
+function loadFrameAt(i) {
+    if (!queue.length) return;
+    idx = Math.max(0, Math.min(i, queue.length - 1));
+    loadFrame(queue[idx]);
 }
 function loadFrame(name) {
     current = name;
     boxes = [];
-    img.src = '/label/frame/' + encodeURIComponent(name) + '?t=' + Date.now();
+    const q = clip ? '&clip=' + encodeURIComponent(clip) : '';
+    img.src = '/label/frame/' + encodeURIComponent(name) + '?t=' + Date.now() + q;
     document.getElementById('status').innerText = 'loading… ' + name;
+    if (mode === 'review') loadBoxes(name);
 }
-img.onload = () => { syncCanvas(); updateStatus({ labeled: 0, skipped: 0, total: 1 }); fetch('/api/label/frames').then(r=>r.json()).then(updateStatus); };
+async function loadBoxes(name) {
+    const q = clip ? '&clip=' + encodeURIComponent(clip) : '';
+    try {
+        const d = await (await fetch('/api/label/boxes?name=' +
+            encodeURIComponent(name) + q)).json();
+        boxes = d.boxes || [];
+        draw();
+    } catch (e) { boxes = []; }
+}
+function prev() { if (queue.length) loadFrameAt(idx - 1); }
+function next() { if (queue.length) loadFrameAt(idx + 1); }
+img.onload = () => { syncCanvas(); updateStatus({ labeled: 0, skipped: 0, total: 1 }); };
 window.addEventListener('resize', syncCanvas);
 
 async function save() {
@@ -786,19 +987,21 @@ async function save() {
     if (!boxes.length) { alert('No boxes on this frame — add one, or use Skip.'); return; }
     const d = await (await fetch('/api/label/save', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: current, boxes })
+        body: JSON.stringify({ name: current, boxes, clip })
     })).json();
     if (d.status !== 'ok') { alert(d.message); return; }
-    loadQueue();
+    if (idx + 1 < queue.length) loadFrameAt(idx + 1);
+    else loadQueue();
 }
 async function skip() {
     if (!current) return;
     const d = await (await fetch('/api/label/skip', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: current })
+        body: JSON.stringify({ name: current, clip })
     })).json();
     if (d.status !== 'ok') { alert(d.message); return; }
-    loadQueue();
+    if (idx + 1 < queue.length) loadFrameAt(idx + 1);
+    else loadQueue();
 }
 async function capture(count) {
     const btns = [document.getElementById('btnCapture'),
@@ -813,11 +1016,17 @@ async function capture(count) {
         if (d.skipped_dark) alert(d.skipped_dark + ' frame(s) too dark, not saved.');
         if (d.status === 'skipped') { alert(d.message); return; }
         if (names.length) {
-            const d2 = await (await fetch('/api/label/frames')).json();
+            mode = 'label';
+            document.getElementById('btnMode').innerText = 'Review labeled';
+            const q = clip ? '?clip=' + encodeURIComponent(clip) : '';
+            const d2 = await (await fetch('/api/label/frames' + q + (q ? '&' : '?') + 'mode=label')).json();
             queue = d2.frames;
+            idx = 0;
+            document.getElementById('done').style.display = 'none';
+            document.getElementById('stage').style.display = 'inline-block';
             updateStatus(d2);
             const first = names.find(n => queue.includes(n));
-            if (first) loadFrame(first);  // label the fresh frame(s) now
+            if (first) loadFrameAt(queue.indexOf(first));  // label the fresh frame(s) now
             else loadQueue();
         } else if (d.status !== 'ok') {
             alert(d.message || 'capture failed');
@@ -832,6 +1041,16 @@ document.getElementById('btnUndo').onclick = () => { boxes.pop(); draw(); };
 document.getElementById('btnClear').onclick = () => { boxes = []; draw(); };
 document.getElementById('btnCapture').onclick = () => capture(1);
 document.getElementById('btnCapture5').onclick = () => capture(5);
+document.getElementById('btnPrev').onclick = prev;
+document.getElementById('btnNext').onclick = next;
+document.getElementById('btnMode').onclick = () => {
+    mode = (mode === 'label') ? 'review' : 'label';
+    document.getElementById('btnMode').innerText =
+        (mode === 'review') ? 'Label unlabeled' : 'Review labeled';
+    document.getElementById('done').style.display = 'none';
+    document.getElementById('stage').style.display = 'inline-block';
+    loadQueue();
+};
 document.getElementById('btnGrow').onclick = () => { sizeW += 10; sizeH = Math.round(sizeW * 0.55); updateSize(); };
 document.getElementById('btnShrink').onclick = () => { sizeW = Math.max(40, sizeW - 10); sizeH = Math.round(sizeW * 0.55); updateSize(); };
 function updateSize() {
@@ -850,8 +1069,30 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'u' || e.key === 'U') { boxes.pop(); draw(); }
     else if (e.key === 'c' || e.key === 'C') { boxes = []; draw(); }
     else if (e.key === 's' || e.key === 'S') { skip(); }
+    else if (e.key === 'ArrowLeft') { prev(); }
+    else if (e.key === 'ArrowRight') { next(); }
     else if (e.key === 'Enter') { save(); }
 });
+
+// Clip selector: populate from /api/label/clips; switching reloads the queue.
+const clipSel = document.getElementById('clipSel');
+async function loadClips() {
+    const d = await (await fetch('/api/label/clips')).json();
+    const cur = clipSel.value || clip;   // honor the ?clip= pre-selection on first load
+    clipSel.innerHTML = '<option value="">Default (in-domain raw)</option>' +
+        '<option value="eval">Eval split (held-out)</option>' +
+        (d.clips || []).map(c => '<option value="' + c + '">' + c + '</option>').join('');
+    clipSel.value = cur;
+    if (cur && cur !== clip) { clip = cur; }   // keep in sync if a clip was pre-selected
+}
+clipSel.onchange = () => {
+    clip = clipSel.value;
+    document.getElementById('done').style.display = 'none';
+    document.getElementById('stage').style.display = 'inline-block';
+    loadQueue();
+};
+document.getElementById('btnReload').onclick = () => { loadClips(); loadQueue(); };
+loadClips();
 loadQueue();
 </script>
 </body>
@@ -869,26 +1110,59 @@ def cam_page():
 
 # --- LABEL SHRIMP DATASET (Phase B) ---
 
-def _label_paths(name):
+# Clip labeling: the dashboard can label either the default in-domain set
+# (shrimp_dataset/raw + labels) or a recorded clip (shrimp_dataset/clips/<name>/
+# images + labels, from capture_clip.py) for temporal eval. A clip name is
+# passed as ?clip=<name> to the label endpoints; None/empty = the default set.
+CLIPS_ROOT = os.path.join(LABEL_ROOT, "clips")
+
+
+def _label_dirs(clip):
+    """Return (raw_dir, labels_dir) for a clip name, or the default set.
+
+    clip is a bare clip folder name under shrimp_dataset/clips/ (basename-only,
+    traversal-safe). None/empty -> the default in-domain raw/labels dirs.
+    The sentinel "eval" -> the held-out eval split (shrimp_dataset/eval/), so
+    its ground truth can be refined with the same annotator.
+    """
+    if clip == "eval":
+        return EVAL_IMAGES_DIR, EVAL_LABELS_DIR
+    if clip:
+        if "/" in clip or "\\" in clip or clip.startswith("."):
+            return None, None
+        raw = os.path.join(CLIPS_ROOT, clip, "images")
+        lbl = os.path.join(CLIPS_ROOT, clip, "labels")
+        if not os.path.isdir(raw):
+            return None, None
+        return raw, lbl
+    return LABEL_RAW_DIR, LABEL_LABELS_DIR
+
+
+def _label_paths(name, clip=None):
     """Return (raw_path, label_path) for a raw-frame basename, else (None, None).
     Basename-only check keeps this safe against path traversal."""
     if not name or "/" in name or "\\" in name or name.startswith("."):
         return None, None
-    raw_p = os.path.join(LABEL_RAW_DIR, name)
+    raw_dir, lbl_dir = _label_dirs(clip)
+    if raw_dir is None:
+        return None, None
+    raw_p = os.path.join(raw_dir, name)
     if not os.path.isfile(raw_p):
         return None, None
-    return raw_p, os.path.join(LABEL_LABELS_DIR,
-                               os.path.splitext(name)[0] + ".txt")
+    return raw_p, os.path.join(lbl_dir, os.path.splitext(name)[0] + ".txt")
 
 
-def _label_counts():
-    os.makedirs(LABEL_LABELS_DIR, exist_ok=True)
+def _label_counts(clip=None):
+    raw_dir, lbl_dir = _label_dirs(clip)
+    if raw_dir is None:
+        return [], 0, 0
+    os.makedirs(lbl_dir, exist_ok=True)
     unlabeled, labeled, skipped = [], 0, 0
-    if os.path.isdir(LABEL_RAW_DIR):
-        frames = sorted(f for f in os.listdir(LABEL_RAW_DIR)
+    if os.path.isdir(raw_dir):
+        frames = sorted(f for f in os.listdir(raw_dir)
                         if f.lower().endswith((".jpg", ".jpeg", ".png")))
         for f in frames:
-            lp = os.path.join(LABEL_LABELS_DIR, os.path.splitext(f)[0] + ".txt")
+            lp = os.path.join(lbl_dir, os.path.splitext(f)[0] + ".txt")
             if not os.path.exists(lp):
                 unlabeled.append(f)
             elif os.path.getsize(lp) == 0:
@@ -896,6 +1170,30 @@ def _label_counts():
             else:
                 labeled += 1
     return unlabeled, labeled, skipped
+
+
+def _labeled_frames(clip=None):
+    """Names of frames that have a non-empty label file (shrimp boxes), else [].
+    Mirrors _label_counts but collects the labeled names for review."""
+    raw_dir, lbl_dir = _label_dirs(clip)
+    if raw_dir is None:
+        return []
+    labeled = []
+    if os.path.isdir(raw_dir):
+        for f in sorted(x for x in os.listdir(raw_dir)
+                        if x.lower().endswith((".jpg", ".jpeg", ".png"))):
+            lp = os.path.join(lbl_dir, os.path.splitext(f)[0] + ".txt")
+            if os.path.exists(lp) and os.path.getsize(lp) > 0:
+                labeled.append(f)
+    return labeled
+
+
+def _list_clips():
+    """Sorted clip folder names under shrimp_dataset/clips/ that have images/."""
+    if not os.path.isdir(CLIPS_ROOT):
+        return []
+    return sorted(d for d in os.listdir(CLIPS_ROOT)
+                  if os.path.isdir(os.path.join(CLIPS_ROOT, d, "images")))
 
 
 def _write_label(label_path, lines):
@@ -910,30 +1208,76 @@ def _write_label(label_path, lines):
 
 @app.route('/label')
 def label_page():
-    return render_template_string(LABEL_PAGE)
+    # ?clip=<name> pre-selects a clip in the label-set dropdown (used by the
+    # dashboard's "Label Clip" button). The value is injected into the page's
+    # JS so the queue loads for that clip on first paint.
+    clip = request.args.get("clip", "")
+    if clip and ("/" in clip or "\\" in clip or clip.startswith(".")):
+        clip = ""
+    return render_template_string(LABEL_PAGE, initial_clip=clip)
 
 
 @app.route('/label/frame/<name>')
 def label_frame(name):
-    raw_p, _ = _label_paths(name)
+    clip = request.args.get("clip")
+    raw_p, _ = _label_paths(name, clip)
     if raw_p is None:
         return "frame not found", 404
     return send_file(raw_p, mimetype="image/jpeg", conditional=True)
 
 
+@app.route('/api/label/clips')
+def label_clips():
+    return jsonify({"clips": _list_clips()})
+
+
 @app.route('/api/label/frames')
 def label_frames():
-    unlabeled, labeled, skipped = _label_counts()
+    clip = request.args.get("clip")
+    mode = request.args.get("mode", "label")
+    unlabeled, labeled, skipped = _label_counts(clip)
+    if mode == "review":
+        frames = _labeled_frames(clip)
+        return jsonify({"frames": frames, "labeled": labeled,
+                        "skipped": skipped,
+                        "total": len(frames)})
     return jsonify({"frames": unlabeled, "labeled": labeled,
                     "skipped": skipped,
                     "total": len(unlabeled) + labeled + skipped})
+
+
+@app.route('/api/label/boxes')
+def label_boxes():
+    """Return the existing YOLO boxes for a frame as full-frame pixel boxes,
+    so the review UI can display and correct them."""
+    clip = request.args.get("clip")
+    name = request.args.get("name", "")
+    raw_p, label_p = _label_paths(name, clip)
+    if raw_p is None:
+        return jsonify({"status": "error", "message": "unknown frame"}), 404
+    img = cv2.imread(raw_p)
+    if img is None:
+        return jsonify({"status": "error", "message": "unreadable frame"}), 500
+    H, W = img.shape[:2]
+    boxes = []
+    if os.path.exists(label_p):
+        with open(label_p) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                _, cx, cy, w, h = (float(v) for v in parts[:5])
+                boxes.append({"x1": (cx - w / 2) * W, "y1": (cy - h / 2) * H,
+                              "x2": (cx + w / 2) * W, "y2": (cy + h / 2) * H})
+    return jsonify({"boxes": boxes})
 
 
 @app.route('/api/label/save', methods=['POST'])
 def label_save():
     """Save boxes for a frame as a YOLO class-0 label file (atomic)."""
     data = request.get_json(silent=True) or {}
-    raw_p, label_p = _label_paths(data.get("name", ""))
+    clip = data.get("clip")
+    raw_p, label_p = _label_paths(data.get("name", ""), clip)
     if raw_p is None:
         return jsonify({"status": "error", "message": "unknown frame"}), 400
     boxes = data.get("boxes") or []
@@ -961,7 +1305,7 @@ def label_save():
         return jsonify({"status": "error",
                         "message": "all boxes degenerate after clamping"}), 400
     _write_label(label_p, lines)
-    unlabeled, labeled, skipped = _label_counts()
+    unlabeled, labeled, skipped = _label_counts(clip)
     return jsonify({"status": "ok", "boxes": len(lines), "labeled": labeled,
                     "skipped": skipped, "remaining": len(unlabeled),
                     "next": unlabeled[0] if unlabeled else None})
@@ -971,11 +1315,12 @@ def label_save():
 def label_skip():
     """Mark a frame as a negative sample (empty label file)."""
     data = request.get_json(silent=True) or {}
-    raw_p, label_p = _label_paths(data.get("name", ""))
+    clip = data.get("clip")
+    raw_p, label_p = _label_paths(data.get("name", ""), clip)
     if raw_p is None:
         return jsonify({"status": "error", "message": "unknown frame"}), 400
     _write_label(label_p, [])  # empty file = labeled negative
-    unlabeled, labeled, skipped = _label_counts()
+    unlabeled, labeled, skipped = _label_counts(clip)
     return jsonify({"status": "ok", "labeled": labeled, "skipped": skipped,
                     "remaining": len(unlabeled),
                     "next": unlabeled[0] if unlabeled else None})
@@ -1232,6 +1577,9 @@ def eval_annotated(name, layer):
         model_path = OLD_MODEL_PATH if layer == "old" else NEW_MODEL_PATH
         if not os.path.isfile(model_path):
             return f"model not found: {model_path}", 404
+        # Tile each layer at its own true training config (old=6x1@512,
+        # new=8x1@416) so the before/after overlay is a fair comparison.
+        shrimp_tiled.set_config(os.path.basename(model_path))
         m = _get_old_model() if layer == "old" else _get_new_model()
         dets = shrimp_tiled.detect_tiled(m, img)
         boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
@@ -1288,6 +1636,7 @@ def toggle_ai():
             if model is None:
                 print(f"Lazy loading YOLO model: {current_model_name}...")
                 model = YOLO(current_model_name)
+                shrimp_tiled.set_config(current_model_name)
         else:
             # Destroy the model and forcefully free the RAM
             print("Unloading YOLO to free RAM...")
@@ -1296,18 +1645,28 @@ def toggle_ai():
 
     return jsonify({"status": "success", "ai_enabled": ai_enabled})
 
+@app.route('/api/ai_status')
+def ai_status():
+    return jsonify({"ai_enabled": ai_enabled,
+                    "model": current_model_name,
+                    "active": (SHRIMP_TILED_ENABLED and ai_enabled
+                               and current_model_name in SHRIMP_MODELS)})
+
 @app.route('/api/switch_model', methods=['POST'])
 def switch_model():
     global model, current_model_name
     data = request.get_json()
     new_model_name = data.get('model')
 
-    if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "shrimp_red_n.pt"]:
+    if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
+                          "shrimp_red_n.pt", "shrimp_red_8x1.pt"]:
         try:
             with model_lock:
                 print(f"Switching model to {new_model_name}...")
                 model = YOLO(new_model_name)
                 current_model_name = new_model_name
+                # Match the tiling layout to the newly selected model's training.
+                shrimp_tiled.set_config(current_model_name)
             return jsonify({"status": "success", "model": current_model_name})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)}), 500
@@ -1418,7 +1777,7 @@ def shrimp_dets():
     with _shrimp_dets_lock:
         dets = list(_shrimp_dets)
     active = (SHRIMP_TILED_ENABLED and ai_enabled
-              and current_model_name == SHRIMP_MODEL)
+              and current_model_name in SHRIMP_MODELS)
     return jsonify({
         "active": active,
         "ai_enabled": ai_enabled,
@@ -1449,7 +1808,14 @@ def shrimp_dets():
             "min_box_px": shrimp_tiled.MIN_BOX_PX,
             "box_scale": shrimp_tiled.BOX_SCALE,
             "hold_ttl_s": SHRIMP_HOLD_TTL_S,
+            "track_iou": shrimp_tiled.TRACK_IOU,
+            "track_hold_passes": shrimp_tiled.TRACK_HOLD_PASSES,
         },
+        # Phase 1.4 tracker diagnostics (live track count + hold state):
+        "tracks": [
+            {"box": [t[0], t[1], t[2], t[3]], "misses": t[4], "conf": t[5]}
+            for t in shrimp_track.get("tracks", [])
+        ],
     })
 
 @app.route('/shrimp_overlay.png')
@@ -1462,7 +1828,7 @@ def shrimp_overlay():
     Only shows boxes when the shrimp detector is actually active (matches the
     old genFrames behavior of drawing nothing when AI is off / non-shrimp model)."""
     active = (SHRIMP_TILED_ENABLED and ai_enabled
-              and current_model_name == SHRIMP_MODEL)
+              and current_model_name in SHRIMP_MODELS)
     with _shrimp_dets_lock:
         dets = list(_shrimp_dets) if active else []
     # Key on the rounded boxes (not conf, which jitters every pass) so a still

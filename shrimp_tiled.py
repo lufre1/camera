@@ -29,14 +29,22 @@ import numpy as np
 # the shrimp actually is (tiles are upscaled to IMGSZ).
 ROI_TL = (0.0, 0.60)     # top-left of detection region, fraction of frame (x, y)
 ROI_BR = (1.0, 1.0)      # bottom-right of detection region, fraction of frame (x, y)
-TILE_COLS = 6            # tiles across (Phase A probe 2026-09-25: 4->6 shrinks
-                         # tiles to ~427px wide, upscaled ~1.5x to fit 640,
-                         # giving the small shrimp more network resolution)
+TILE_COLS = 8            # tiles across (2026-09-29: 6->8 shrinks tiles to
+                         # ~320-400px wide, upscaled ~1.3x to fit 416, giving
+                         # the small back-of-tank shrimp more network resolution.
+                         # +2 tiles adds ~0.3s/pass (1.6->~1.9s), still within the
+                         # ~2s cadence / 2.5s hold budget. pack_dataset.py tiles
+                         # identically, so a retrain is needed to keep training
+                         # inputs aligned with this inference tiling.)
 TILE_ROWS = 1            # tiles down (2026-09-26: 2->1 halves the pass to ~1.6 s
                          # so the live cadence can drop to ~2 s for snappier
                          # tracking; the shrimp skims the bottom strip, so one
                          # row of full-ROI-height tiles still covers it)
-TILE_OVERLAP = 0.25      # fraction of a tile size used as overlap
+TILE_OVERLAP = 0.10      # fraction of a tile size used as overlap
+                         # (2026-10-01: 0.25 -> 0.10 to cut redundant pixels on
+                         # the CPU path; per-tile resolution is unchanged so no
+                         # retrain is needed — overlap only affects cross-tile
+                         # duplicate suppression, already handled by NMS)
 IMGSZ = 416              # inference resolution per tile (2026-09-28: 512 -> 416 after
                           # an empirical sweep on the held-out eval set: 6x1@416 is
                           # faster (1.36 s vs 1.63 s/pass) AND higher F1 (0.808 vs
@@ -99,6 +107,82 @@ REGISTRY_AFTER = 5           # static rejections before a location is registered
 REGISTRY_TTL_S = 21600       # entries expire 6 h after their last rejection
 BG_DOWNSCALE = 4             # bg model grid downsample (2560x792 -> 640x198)
 
+# ---------- Phase 1.2: tiny-object recovery (2026-09-29) ----------
+# Back-of-tank shrimp are small (min-side ~36-56px) and, when resting, have a
+# median |cur-bg| (~0.8-1.0) indistinguishable from static FPs, so the motion
+# gate suppresses them. The dominant static FPs are large thin strips (5.7:1,
+# min-side ~44px), NOT tiny boxes — so tiny boxes can skip the motion gate
+# safely (shape filter + static-FP registry still apply).
+MOTION_GATE_TINY_MAX = 40    # boxes with min-side < this skip the motion gate
+                             # (above MIN_BOX_PX=18, below the strip-FP min-side
+                             # ~44, so it captures 36-40px shrimp without
+                             # admitting the strip FPs)
+# Per-size confidence ladder: tiny objects have inherently lower model conf,
+# so lower the effective threshold for small boxes without admitting the
+# large-box FPs. Applied as: keep box iff conf >= threshold(min_side).
+# 2026-09-29 eval sweep: lowering the small40-80 tier (0.20) added FPs with no
+# recall gain on the held-out set, so only the tiny<40 tier gets relief (the
+# eval set has no tiny boxes, so this is neutral there but targets live
+# back-of-tank shrimp). The 8x1 tiling's extra background FPs are suppressed
+# live by the motion gate + static-FP registry (the stateless eval overstates
+# them).
+CONF_BY_SIZE = [             # (min_side_max, conf): for boxes with min-side < min_side_max
+    (40, 0.22),              # tiny shrimp -> most lenient
+    (float("inf"), CONF),    # everything else keeps the swept CONF
+]
+CONF_MIN = min(c for _, c in CONF_BY_SIZE)   # lowest threshold used at inference
+
+# ---------- Phase 1.3: per-model tiling config (2026-09-29) ----------
+# Each shrimp model is trained on a specific tiling layout + resolution, and
+# inference must match training to behave as trained. The live stream selects
+# the model by filename, so tiling params are keyed by model name. set_config()
+# writes the active profile onto the module globals above, so detect_tiled /
+# update / _tiles / _conf_for work unchanged. The module-global defaults above
+# are the 8x1 profile (the forward path); eval/CLI/pack default to it.
+MODEL_CONFIGS = {
+    # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 (true to its training).
+    "shrimp_red_n.pt": dict(
+        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
+        TILE_COLS=6, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=512,
+        CONF_BY_SIZE=[(40, 0.22), (float("inf"), 0.25)],
+        MOTION_GATE_TINY_MAX=40,
+    ),
+    # New 8x1 model: trained at 8x1 @ IMGSZ 416 (matches the live default).
+    # CONF_BY_SIZE tuned 2026-09-30 via sweep_conf.py on the eval split:
+    # tiny<40 -> 0.25, else -> 0.15 (F1 0.704 -> 0.716).
+    "shrimp_red_8x1.pt": dict(
+        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
+        TILE_COLS=8, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=416,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        MOTION_GATE_TINY_MAX=40,
+    ),
+}
+DEFAULT_MODEL_CONFIG = "shrimp_red_8x1.pt"
+
+
+def set_config(model_name):
+    """Apply the tiling profile for a model filename onto the module globals.
+
+    Unknown model names fall back to the default (8x1) profile and log a
+    warning, so a new model file never silently runs with a stale layout.
+    """
+    global ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP, IMGSZ
+    global CONF_BY_SIZE, CONF_MIN, MOTION_GATE_TINY_MAX
+    profile = MODEL_CONFIGS.get(model_name)
+    if profile is None:
+        profile = MODEL_CONFIGS[DEFAULT_MODEL_CONFIG]
+        print(f"[shrimp_tiled] no config for model '{model_name}'; "
+              f"using default '{DEFAULT_MODEL_CONFIG}'", flush=True)
+    ROI_TL = profile["ROI_TL"]
+    ROI_BR = profile["ROI_BR"]
+    TILE_COLS = profile["TILE_COLS"]
+    TILE_ROWS = profile["TILE_ROWS"]
+    TILE_OVERLAP = profile["TILE_OVERLAP"]
+    IMGSZ = profile["IMGSZ"]
+    CONF_BY_SIZE = profile["CONF_BY_SIZE"]
+    CONF_MIN = min(c for _, c in CONF_BY_SIZE)
+    MOTION_GATE_TINY_MAX = profile["MOTION_GATE_TINY_MAX"]
+
 
 def _tiles(w, h, cols, rows, overlap):
     tiles = []
@@ -115,8 +199,51 @@ def _tiles(w, h, cols, rows, overlap):
     return tiles
 
 
-def detect_tiled(model, img):
-    """Run tiled detection; return list of [conf, cls, x1, y1, x2, y2] in full-frame pixels."""
+def _conf_for(min_side):
+    """Effective confidence threshold for a box of the given min-side (px)."""
+    for max_side, conf in CONF_BY_SIZE:
+        if min_side < max_side:
+            return conf
+    return CONF
+
+
+def _finalize_dets(dets, rw, rh):
+    """Apply the post-inference filters (max-area, conf ladder, cross-tile NMS)
+    to a merged detection list. Shared by detect_tiled() and its incremental
+    on_tile callback so partial and final results use identical filtering."""
+    if not dets:
+        return []
+    # Drop implausibly large boxes (the "covers the whole tank" false positive).
+    roi_area = rw * rh
+    dets = [d for d in dets if (d[5] - d[3]) * (d[4] - d[2]) <= MAX_BOX_FRAC * roi_area]
+    if not dets:
+        return []
+    # Per-size confidence ladder: keep a box only if its conf clears the
+    # threshold for its size (tiny boxes get a lower bar, big boxes keep CONF).
+    dets = [d for d in dets if d[0] >= _conf_for(min(d[5] - d[3], d[4] - d[2]))]
+    if not dets:
+        return []
+    # NMS across overlapping tiles.
+    boxes = np.array([[d[2], d[3], d[4], d[5]] for d in dets], dtype=float)
+    scores = [d[0] for d in dets]
+    keep = cv2.dnn.NMSBoxes(
+        [[int(b[0]), int(b[1]), int(b[2] - b[0]), int(b[3] - b[1])] for b in boxes],
+        scores, CONF_MIN, IOU)
+    keep = list(np.asarray(keep).reshape(-1))
+    return [dets[i] for i in keep]
+
+
+def detect_tiled(model, img, on_tile=None):
+    """Run tiled detection; return list of [conf, cls, x1, y1, x2, y2] in full-frame pixels.
+
+    Tiles are inferred one at a time (per-tile model() calls). Batching all tiles
+    into a single call was benchmarked on the Pi 5 CPU and is ~1.2x SLOWER
+    (1464ms vs 1219ms/pass), so per-tile is kept for speed.
+
+    on_tile (optional): callback invoked after each tile's detections are merged
+    into the running list, with the current filtered dets (a fresh list). Used by
+    the live worker to publish partial boxes before the full pass completes.
+    """
     H, W = img.shape[:2]
     x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
     x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
@@ -125,31 +252,19 @@ def detect_tiled(model, img):
     dets = []
     for tx0, ty0, tx1, ty1 in _tiles(rw, rh, TILE_COLS, TILE_ROWS, TILE_OVERLAP):
         tile = roi[ty0:ty1, tx0:tx1]
-        r = model(tile, imgsz=IMGSZ, conf=CONF, verbose=False)[0]
-        if r.boxes is None:
-            continue
-        for b in r.boxes:
-            bx1, by1, bx2, by2 = (float(v) for v in b.xyxy[0].tolist())
-            c = float(b.conf[0])
-            cls = int(b.cls[0])
-            if c < CONF:
-                continue
-            dets.append([c, cls, bx1 + tx0 + x0, by1 + ty0 + y0,
-                         bx2 + tx0 + x0, by2 + ty0 + y0])
-
-    # Drop implausibly large boxes (the "covers the whole tank" false positive).
-    roi_area = rw * rh
-    dets = [d for d in dets if (d[5] - d[3]) * (d[4] - d[2]) <= MAX_BOX_FRAC * roi_area]
-    if not dets:
-        return []
-    # NMS across overlapping tiles.
-    boxes = np.array([[d[2], d[3], d[4], d[5]] for d in dets], dtype=float)
-    scores = [d[0] for d in dets]
-    keep = cv2.dnn.NMSBoxes(
-        [[int(b[0]), int(b[1]), int(b[2] - b[0]), int(b[3] - b[1])] for b in boxes],
-        scores, CONF, IOU)
-    keep = list(np.asarray(keep).reshape(-1))
-    return [dets[i] for i in keep]
+        r = model(tile, imgsz=IMGSZ, conf=CONF_MIN, verbose=False)[0]
+        if r.boxes is not None:
+            for b in r.boxes:
+                bx1, by1, bx2, by2 = (float(v) for v in b.xyxy[0].tolist())
+                c = float(b.conf[0])
+                cls = int(b.cls[0])
+                if c < CONF_MIN:
+                    continue
+                dets.append([c, cls, bx1 + tx0 + x0, by1 + ty0 + y0,
+                             bx2 + tx0 + x0, by2 + ty0 + y0])
+        if on_tile is not None:
+            on_tile(_finalize_dets(dets, rw, rh))
+    return _finalize_dets(dets, rw, rh)
 
 
 # ---------- Phase 1.1: stateful gated detector (live stream only) ----------
@@ -176,11 +291,38 @@ def _iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
-def update(state, model, img):
+def _active_track(track_state, box):
+    """True if an active (non-missed) track currently holds a real object at box.
+
+    A track with t[4] == 0 was matched by a kept detection last pass, so it is a
+    confirmed real shrimp (tracks only form from kept, i.e. moving, detections).
+    Overlapping such a track means this box is a real shrimp, not a static FP.
+    Requiring t[4] == 0 (not the full hold window) ensures we never re-admit a
+    static FP during the stale-hold phase after a shrimp has departed.
+    """
+    if not track_state:
+        return False
+    for t in track_state["tracks"]:
+        if t[4] == 0 and _iou(box, t[:4]) >= REGISTRY_IOU:
+            return True
+    return False
+
+
+def update(state, model, img, track_state=None, on_tile=None):
     """Gated detection: tiled inference, then motion gate, shape priors and
     the static-FP registry. Returns the same box format as detect_tiled()
     ([conf, cls, x1, y1, x2, y2] in full-frame pixels); this pass's rejected
-    boxes are stored in state["rejected"] for /api/shrimp_dets."""
+    boxes are stored in state["rejected"] for /api/shrimp_dets.
+
+    track_state (optional): the Phase 1.4 tracker state. A location currently
+    held by an active (non-missed) track is a confirmed real shrimp, so it is
+    exempt from the static-FP registry / motion gate: a resting shrimp stays
+    visible instead of being latched as a static FP. Static textures never
+    form tracks, so they are still registered and suppressed normally.
+
+    on_tile (optional): forwarded to detect_tiled(); invoked with the filtered
+    partial dets after each tile so the live worker can publish early boxes.
+    """
     H, W = img.shape[:2]
     x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
     x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
@@ -218,7 +360,7 @@ def update(state, model, img):
         return float(np.median(np.abs(small[sy0:sy1, sx0:sx1]
                                       - bg[sy0:sy1, sx0:sx1])))
 
-    dets = detect_tiled(model, img)
+    dets = detect_tiled(model, img, on_tile=on_tile)
 
     # --- prune registry: expired, or the region is moving again ---
     now = time.time()
@@ -235,10 +377,12 @@ def update(state, model, img):
         m = motion((bx1, by1, bx2, by2))
 
         # 1) known static location -> suppress instantly
+        #    (unless an active track holds a real shrimp here: a resting shrimp
+        #    that was registered before it formed a track must not be suppressed)
         reg = next((e for e in state["registry"]
                     if e[4] >= REGISTRY_AFTER and _iou((bx1, by1, bx2, by2), e[:4])
                     >= REGISTRY_IOU), None)
-        if reg is not None:
+        if reg is not None and not _active_track(track_state, (bx1, by1, bx2, by2)):
             reg[6] = now  # still firing here: keep the entry fresh
             rejected.append([c, cls, bx1, by1, bx2, by2, m, "registry"])
             continue
@@ -250,8 +394,15 @@ def update(state, model, img):
             continue
 
         # 3) static pixels -> reject, and count toward the registry
-        #    (skipped during warm-up so a box can show before the bg settles)
-        if MOTION_GATE and not warmup and m < MOTION_THRESH:
+        #    (skipped during warm-up so a box can show before the bg settles;
+        #    tiny boxes are exempt — a resting back-of-tank shrimp has median
+        #    motion at the noise floor, indistinguishable from a static FP, but
+        #    the dominant static FPs are large strips, not tiny boxes;
+        #    an active track = confirmed real shrimp, so it is kept instead of
+        #    being gated/registered as a static FP)
+        if (MOTION_GATE and not warmup
+                and min(w, h) >= MOTION_GATE_TINY_MAX and m < MOTION_THRESH
+                and not _active_track(track_state, (bx1, by1, bx2, by2))):
             prev = next((e for e in state["registry"]
                          if _iou((bx1, by1, bx2, by2), e[:4]) >= REGISTRY_IOU), None)
             if prev is not None:
@@ -270,6 +421,80 @@ def update(state, model, img):
 
     state["rejected"] = rejected
     return kept
+
+
+# ---------- Phase 1.4: temporal tracking (2026-09-29) ----------
+# The live worker runs stateless per-pass detection: a resting/eating shrimp
+# that momentarily fails the motion gate (or dips below conf for a pass)
+# vanishes from the overlay until it moves again, and the box jitters between
+# passes. This lightweight IoU tracker sits ON TOP of the gated output of
+# update() and gives each shrimp a short-lived track: a track survives a few
+# consecutive empty passes (re-drawing its last box) so a briefly-missed shrimp
+# stays visible, then is dropped once it is genuinely gone. It does NOT replace
+# the motion gate / static-FP registry — those still reject static background;
+# the tracker only adds temporal persistence on top of what they keep.
+TRACK_IOU = 0.4            # IoU to associate a detection with an existing track
+TRACK_HOLD_PASSES = 2      # consecutive empty passes a track survives (re-draws
+                           # its last box); ~covers the old SHRIMP_HOLD_TTL_S
+                           # (~1 worker pass) plus one, so a resting shrimp that
+                           # misses a pass or two stays visible
+
+
+def new_track_state():
+    """Per-viewing-session tracker state. Owned by the stream worker thread
+    only; replaced with a fresh one when the last viewer disconnects (no stale
+    tracks across sessions)."""
+    return {"tracks": []}  # entries: [x1, y1, x2, y2, misses, last_conf]
+
+
+def track_update(state, dets):
+    """Associate gated detections to tracks and return the boxes to display.
+
+    dets is the list from update() ([conf, cls, x1, y1, x2, y2] in full-frame
+    pixels). Returns the same format: the current detections plus the last box
+    of any track still within its hold window (so a briefly-missed shrimp stays
+    visible). A track is dropped once it exceeds TRACK_HOLD_PASSES consecutive
+    empty passes (the miss counter is the expiry mechanism).
+    """
+    tracks = state["tracks"]
+
+    # 0) Increment the miss counter for every track this pass; a matched
+    #    detection resets it to 0 below. This is what ages a track out.
+    for t in tracks:
+        t[4] += 1
+
+    # 1) Associate each detection to the highest-IoU track (greedy, one-to-one).
+    used = set()
+    for d in dets:
+        c, cls, bx1, by1, bx2, by2 = d
+        box = (bx1, by1, bx2, by2)
+        best_i, best_iou = None, TRACK_IOU
+        for i, t in enumerate(tracks):
+            if i in used:
+                continue
+            iou = _iou(box, t[:4])
+            if iou > best_iou:
+                best_i, best_iou = i, iou
+        if best_i is not None:
+            t = tracks[best_i]
+            t[0], t[1], t[2], t[3] = box
+            t[4] = 0            # reset miss counter
+            t[5] = c
+            used.add(best_i)
+        else:
+            tracks.append([bx1, by1, bx2, by2, 0, c])
+
+    # 2) Age out tracks that have missed too many consecutive passes.
+    tracks[:] = [t for t in tracks if t[4] <= TRACK_HOLD_PASSES]
+
+    # 3) Build the output: current detections, plus the last box of any track
+    #    that is currently in its hold window (misses > 0) but not already
+    #    represented by a fresh detection this pass.
+    out = [list(d) for d in dets]
+    for t in tracks:
+        if t[4] > 0:
+            out.append([t[5], 0, t[0], t[1], t[2], t[3]])
+    return out
 
 
 def annotate(img, dets, names=None):

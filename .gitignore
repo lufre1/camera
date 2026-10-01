@@ -25,6 +25,8 @@ shrimp_dataset/raw/
 shrimp_dataset/eval/images/
 shrimp_dataset/review/
 shrimp_in_domain/
+shrimp_in_domain_*/
+shrimp_mined_neg/
 preprocessed_images/
 
 # Generated / scratch outputs

@@ -3,7 +3,7 @@
 
 Reads shrimp_dataset/raw/*.jpg + shrimp_dataset/labels/*.txt (label with no
 valid lines = negative), crops each frame to the detection ROI and tiles it
-exactly like the live tiler (shrimp_tiled._tiles: 6x1, 25% overlap) at the
+exactly like the live tiler (shrimp_tiled._tiles: 8x1, 25% overlap) at the
 inference resolution, re-projecting labels into tile coordinates. Splits
 80/20 stratified on (illumination modality x positive/negative) so the val
 split contains all lighting conditions (dim + bright) and both classes, and
@@ -20,6 +20,7 @@ Usage:
 Refuses to pack with fewer than 20 positive (shrimp) frames.
 """
 import argparse
+import glob
 import json
 import os
 import random
@@ -212,7 +213,21 @@ def _tile_frame(img, label_path):
     return out
 
 
-def build(items):
+def build(items, out=OUT, dataset_id="shrimp-in-domain",
+          title="Shrimp In-Domain (tank wide-shot, tiled)",
+          desc=("In-domain frames from the tank camera, cropped to the "
+                "detection ROI and tiled exactly like the live tiler "
+                "(8x1, 25% overlap) at the inference resolution. YOLO "
+                "class 0 = red_shrimp; empty label file = negative tile "
+                "(no shrimp)."),
+          mined_dir=None):
+    """Build the packed dataset.
+
+    If mined_dir is given (a mine_hard_negatives.py output folder with
+    train/images + train/labels), its mined negative tiles are copied into the
+    TRAIN split only (never val/eval) so the model learns to reject the
+    specific background it currently false-positives on.
+    """
     # Clear any stale output from a previous build so the dataset contains only
     # the freshly generated tiles (old full-frame/downscaled files would
     # otherwise pollute the pushed dataset with mixed resolutions). Also remove
@@ -221,15 +236,15 @@ def build(items):
     # train/ + val/ + dataset-metadata.json.
     for split in ("train", "val"):
         for kind in ("images", "labels"):
-            d = os.path.join(OUT, split, kind)
+            d = os.path.join(out, split, kind)
             if os.path.isdir(d):
                 shutil.rmtree(d)
             os.makedirs(d, exist_ok=True)
-    if os.path.isdir(OUT):
-        for name in os.listdir(OUT):
+    if os.path.isdir(out):
+        for name in os.listdir(out):
             if name in ("train", "val", "dataset-metadata.json"):
                 continue
-            p = os.path.join(OUT, name)
+            p = os.path.join(out, name)
             if os.path.isdir(p):
                 shutil.rmtree(p)
             elif os.path.isfile(p):
@@ -274,30 +289,51 @@ def build(items):
         for ti, (tile, rows) in enumerate(_tile_frame(im, lf)):
             base = os.path.splitext(os.path.basename(img))[0]
             name = f"{base}_t{ti}.jpg"
-            cv2.imwrite(os.path.join(OUT, split, "images", name), tile,
+            cv2.imwrite(os.path.join(out, split, "images", name), tile,
                         [cv2.IMWRITE_JPEG_QUALITY, 85])
-            with open(os.path.join(OUT, split, "labels",
+            with open(os.path.join(out, split, "labels",
                                    os.path.splitext(name)[0] + ".txt"), "w") as f:
                 for row in rows:
                     f.write(row + "\n")
             counts[split][0 if rows else 1] += 1
 
+    # Merge mined hard negatives into the TRAIN split only (never val/eval).
+    # These are tiles where the model false-positives; adding them as empty-
+    # label negatives teaches the model to reject that background.
+    if mined_dir and os.path.isdir(os.path.join(mined_dir, "train", "images")):
+        m_img = os.path.join(mined_dir, "train", "images")
+        m_lbl = os.path.join(mined_dir, "train", "labels")
+        n_mined = 0
+        for mf in sorted(glob.glob(os.path.join(m_img, "*.jpg"))):
+            base = os.path.splitext(os.path.basename(mf))[0]
+            dst = os.path.join(out, "train", "images", f"mined_{base}.jpg")
+            shutil.copy2(mf, dst)
+            src_lbl = os.path.join(m_lbl, base + ".txt")
+            dst_lbl = os.path.join(out, "train", "labels",
+                                   f"mined_{base}.txt")
+            if os.path.exists(src_lbl):
+                shutil.copy2(src_lbl, dst_lbl)
+            else:
+                open(dst_lbl, "w").close()  # empty = negative
+            counts["train"][1] += 1
+            n_mined += 1
+        if n_mined:
+            print(f"merged {n_mined} mined hard negatives into train")
+            desc = desc + (f" Includes {n_mined} mined hard-negative tiles "
+                           f"(train only).")
+
     user = kaggle_user()
     meta = {
-        "title": "Shrimp In-Domain (tank wide-shot, tiled)",
-        "id": f"{user}/shrimp-in-domain",
+        "title": title,
+        "id": f"{user}/{dataset_id}",
         "version": 1,
         "dataset_type": "dataset",
         "keywords": ["yolo", "detection", "shrimp"],
         "licenses": [{"name": "CC0-1.0"}],
-        "description": ("In-domain frames from the tank camera, cropped to the "
-                        "detection ROI and tiled exactly like the live tiler "
-                        "(6x1, 25% overlap) at the inference resolution. YOLO "
-                        "class 0 = red_shrimp; empty label file = negative tile "
-                        "(no shrimp)."),
+        "description": desc,
     }
     # kaggle CLI requires the metadata file to be named dataset-metadata.json
-    with open(os.path.join(OUT, "dataset-metadata.json"), "w") as f:
+    with open(os.path.join(out, "dataset-metadata.json"), "w") as f:
         json.dump(meta, f, indent=2)
     t, v = counts["train"], counts["val"]
     print(f"train: {t[0]} positive / {t[1]} negative   val: {v[0]} positive / {v[1]} negative")
@@ -378,7 +414,35 @@ def main():
                     help="push the dataset(s) to Kaggle with the kaggle CLI")
     ap.add_argument("--weights", action="store_true",
                     help="also package shrimp_red_n.pt as the v1-weights dataset")
+    ap.add_argument("--model", default="shrimp_red_8x1.pt",
+                    help="model whose tiling profile to pack for (a key of "
+                         "shrimp_tiled.MODEL_CONFIGS); sets the tile layout + "
+                         "resolution so training inputs match that model's "
+                         "inference. Default: shrimp_red_8x1.pt (8x1@416).")
+    ap.add_argument("--out", default=None,
+                    help="output folder for the packed dataset (default: "
+                         "shrimp_in_domain_<model-stem>)")
+    ap.add_argument("--mine-negatives", default=None, metavar="MODEL",
+                    help="first run mine_hard_negatives.py with MODEL (the "
+                         "detection model that produces the FPs), tiling at "
+                         "--model's profile, and merge the mined hard "
+                         "negatives into the train split")
     args = ap.parse_args()
+
+    # Match the tiling layout to the target model so the packed tiles are
+    # identical to what that model's live inference produces.
+    shrimp_tiled.set_config(args.model)
+    model_stem = os.path.splitext(os.path.basename(args.model))[0]
+    out = args.out or os.path.join(ROOT, f"shrimp_in_domain_{model_stem}")
+    # Kaggle dataset slugs allow only alphanumeric + '-', so map '_' -> '-'.
+    dataset_id = f"shrimp-in-domain-{model_stem.replace('_', '-')}"
+    title = f"Shrimp In-Domain ({model_stem}, tiled)"
+    desc = (f"In-domain frames from the tank camera, cropped to the detection "
+            f"ROI and tiled exactly like the live tiler "
+            f"({shrimp_tiled.TILE_COLS}x{shrimp_tiled.TILE_ROWS}, "
+            f"{int(shrimp_tiled.TILE_OVERLAP * 100)}% overlap) at the inference "
+            f"resolution ({shrimp_tiled.IMGSZ}). YOLO class 0 = red_shrimp; "
+            f"empty label file = negative tile (no shrimp).")
 
     items = collect()
     n_pos = sum(1 for *_, p in items.values() if p)
@@ -397,15 +461,27 @@ def main():
             print(f"REFUSING: only {n_pos} positives left after carving eval. "
                   "Label more frames first.")
             return 1
-    meta_id, t, v = build(items)
-    print(f"dataset folder ready: {OUT}")
+    mined_dir = None
+    if args.mine_negatives:
+        import mine_hard_negatives
+        rc = mine_hard_negatives.main(["--model", args.mine_negatives,
+                                       "--tile-config", args.model])
+        if rc != 0:
+            print("mining failed; aborting (no dataset built)")
+            return 1
+        mined_dir = os.path.join(ROOT, "shrimp_mined_neg", model_stem)
+    meta_id, t, v = build(items, out=out, dataset_id=dataset_id,
+                          title=title, desc=desc, mined_dir=mined_dir)
+    print(f"dataset folder ready: {out}")
     if args.push:
-        notes = (f"iter2: {t[0] + t[1]} train / {v[0] + v[1]} val in-domain frames "
-                 f"({n_pos} pos, {len(items) - n_pos} neg, 2 days of captures)")
-        push(OUT, meta_id, notes=notes)
+        notes = (f"{t[0] + t[1]} train / {v[0] + v[1]} val in-domain tiles "
+                 f"({n_pos} pos, {len(items) - n_pos} neg frames)")
+        if mined_dir:
+            notes += " + mined hard negatives (train only)"
+        push(out, meta_id, notes=notes)
     else:
-        print("next step:  kaggle datasets create -p shrimp_in_domain   (or rerun with --push)")
-    print("then in the Kaggle notebook: Add Input -> Datasets -> shrimp-in-domain + shrimp-weights-v1, "
+        print(f"next step:  kaggle datasets create -p {out}   (or rerun with --push)")
+    print(f"then in the Kaggle notebook: Add Input -> Datasets -> {dataset_id} + shrimp-weights-v1, "
           "run train_shrimp_v2.py")
     if args.weights:
         package_weights()

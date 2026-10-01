@@ -16,6 +16,12 @@
 # resolution. The val split is stratified by illumination modality (dim + bright)
 # so it covers all lighting conditions.
 #
+# v4 (2026-09-29): the 8x1 model. pack_dataset.py now tiles at 8x1, 25% overlap,
+# ~400x576 tiles (shrimp_tiled: TILE_COLS=8, IMGSZ=416), and training runs at
+# imgsz=416 to match the live tiler's per-tile inference resolution for the
+# shrimp_red_8x1.pt model. Augmentations: mosaic + copy_paste enabled for
+# small-object density, mild degrees, lr0=0.005 + cos_lr to stabilize the tail.
+#
 # --- Kaggle setup (one-time) ------------------------------------------------
 # A) Upload your labeled in-domain data as a Kaggle Dataset with this layout:
 #      shrimp-in-domain/
@@ -193,13 +199,15 @@ if IN_DOMAIN is None:
                 z.extractall(IN_DOMAIN)
             print("EXTRACTED:", zp, "->", IN_DOMAIN)
 if IN_DOMAIN is None:
-    if _download_dataset("lufre1/shrimp-in-domain", "/kaggle/working/in_domain") \
+    if _download_dataset("lufre1/shrimp-in-domain-shrimp-red-8x1",
+                         "/kaggle/working/in_domain") \
        and os.path.isdir("/kaggle/working/in_domain/train/images"):
         IN_DOMAIN = "/kaggle/working/in_domain"
 if IN_DOMAIN is None:
     raise SystemExit(
         "In-domain dataset not found (attached inputs listed above). Fix: "
-        "Add Input -> Datasets -> lufre1/shrimp-in-domain in the notebook UI.")
+        "Add Input -> Datasets -> lufre1/shrimp-in-domain-shrimp-red-8x1 "
+        "in the notebook UI.")
 print("IN_DOMAIN:", IN_DOMAIN)
 
 V1_WEIGHTS = None
@@ -278,28 +286,37 @@ model = YOLO(V1_WEIGHTS)
 model.train(
     data=os.path.join(merged, "data.yaml"),
     # imgsz matches the live tiler's per-tile inference resolution
-    # (shrimp_tiled.IMGSZ = 512). The in-domain data is already tiled ROI
-    # crops at ~532x576, so the model sees inputs identical to inference.
-    imgsz=512,
+    # (shrimp_tiled.IMGSZ = 416 for the 8x1 model). The in-domain data is
+    # already tiled ROI crops at ~400x576 (8x1 layout), so the model sees
+    # inputs identical to inference.
+    imgsz=416,
     epochs=100,
     batch=32,
     device=0,
     workers=2,
     patience=30,
-    # Conservative augmentations: mild color jitter to bridge the bluish-
-    # training / greenish-live-tank cast, safe horizontal flip (shrimp are
-    # left/right symmetric), mild scale/translate for small-object robustness.
-    # Mosaic/rotation/perspective are disabled — they are aggressive and hurt
-    # tiny-object detection on a level, static tank.
+    # Augmentations (2026-09-29): mosaic + copy_paste are enabled to boost
+    # small-object instance density (the back-of-tank shrimp are tiny and
+    # sparse); copy_paste pastes small shrimp crops onto backgrounds, the
+    # single best lever for tiny-object recall. Mild degrees for rotation
+    # robustness. close_mosaic un-mosaics the final epochs to stabilize.
+    # hsv/fliplr/scale/translate stay conservative; perspective stays off
+    # (it distorts small boxes badly).
     hsv_h=0.015,
     hsv_s=0.4,
     hsv_v=0.4,
     fliplr=0.5,
     scale=0.5,
     translate=0.1,
-    mosaic=0.0,
-    degrees=0.0,
+    mosaic=0.5,
+    close_mosaic=10,
+    copy_paste=0.4,
+    degrees=5,
     perspective=0.0,
+    # Slightly lower LR for the small dataset + cosine schedule to stabilize
+    # the end-of-run val jitter seen in the previous run's results.csv.
+    lr0=0.005,
+    cos_lr=True,
     project="/kaggle/working/runs",
     name="shrimp_v2",
 )

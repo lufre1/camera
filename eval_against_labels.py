@@ -53,7 +53,10 @@ def load_gt(label_path, W, H, roi=None):
 
 
 def match(dets, gts):
-    """Greedy one-to-one matching by IoU >= MATCH_IOU. Returns (tp, fp, fn)."""
+    """Greedy one-to-one matching by IoU >= MATCH_IOU.
+
+    Returns (tp, fp, fn, matched_gt) where matched_gt is the set of GT indices
+    that were matched (used for FN bucketing)."""
     det_boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
     pairs = []
     for di, db in enumerate(det_boxes):
@@ -70,7 +73,25 @@ def match(dets, gts):
         used_d.add(di)
         used_g.add(gi)
         tp += 1
-    return tp, len(dets) - tp, len(gts) - tp
+    return tp, len(dets) - tp, len(gts) - tp, used_g
+
+
+def size_bucket(min_side):
+    """Bucket a box's min-side (px) into tiny/small/big for FN analysis."""
+    if min_side < 40:
+        return "tiny<40"
+    if min_side < 80:
+        return "small40-80"
+    return "big>80"
+
+
+def tile_col_of(cx, W):
+    """Which tiler column (0-based) a box center falls in, given the live ROI."""
+    x0 = int(W * shrimp_tiled.ROI_TL[0])
+    x1 = int(W * shrimp_tiled.ROI_BR[0])
+    rw = x1 - x0
+    col = int((cx - x0) / (rw / shrimp_tiled.TILE_COLS))
+    return max(0, min(shrimp_tiled.TILE_COLS - 1, col))
 
 
 def main() -> int:
@@ -81,7 +102,18 @@ def main() -> int:
     ap.add_argument("--roi", type=float, nargs=4,
                     metavar=("L", "T", "R", "B"), default=None,
                     help="override ROI as fractions of frame (left top right bottom)")
+    ap.add_argument("--bucket", action="store_true",
+                    help="also bucket false negatives by (tile column, box size) "
+                         "to show where misses concentrate")
+    ap.add_argument("--model-config", default=None,
+                    help="tiling profile name (a key of shrimp_tiled.MODEL_CONFIGS) "
+                         "to evaluate with; defaults to the model filename so each "
+                         "model is validated at its own true tiling")
     args = ap.parse_args()
+
+    # Match the tiling layout to the model being evaluated (per-model config),
+    # so inference is true to that model's training. Defaults to the model name.
+    shrimp_tiled.set_config(args.model_config or args.model)
 
     if args.roi is not None:
         l, t, r, b = args.roi
@@ -102,6 +134,7 @@ def main() -> int:
         return 1
 
     tot_tp = tot_fp = tot_fn = tot_excl = 0
+    fn_buckets = {}   # (tile_col, size_bucket) -> count of false negatives
     for p in files:
         img = cv2.imread(p)
         if img is None:
@@ -113,11 +146,19 @@ def main() -> int:
         all_gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H)
         gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H, roi=roi)
         tot_excl += len(all_gts) - len(gts)
-        tp, fp, fn = match(dets, gts)
+        tp, fp, fn, matched_gt = match(dets, gts)
         tot_tp += tp
         tot_fp += fp
         tot_fn += fn
         print(f"{stem}: {len(dets)} det, {len(gts)} gt, TP={tp} FP={fp} FN={fn}")
+        if args.bucket:
+            for gi, (bx1, by1, bx2, by2) in enumerate(gts):
+                if gi in matched_gt:
+                    continue
+                cx = (bx1 + bx2) / 2.0
+                ms = min(bx2 - bx1, by2 - by1)
+                key = (tile_col_of(cx, W), size_bucket(ms))
+                fn_buckets[key] = fn_buckets.get(key, 0) + 1
 
     prec = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) else float("nan")
     rec = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) else float("nan")
@@ -126,6 +167,13 @@ def main() -> int:
     print(f"images: {len(files)}   TP={tot_tp} FP={tot_fp} FN={tot_fn}"
           f"  (GT excluded outside ROI: {tot_excl})")
     print(f"precision={prec:.3f}  recall={rec:.3f}  F1={f1:.3f}")
+    if args.bucket:
+        print("\n=== FN by (tile col, size) ===")
+        for col in range(shrimp_tiled.TILE_COLS):
+            for sb in ("tiny<40", "small40-80", "big>80"):
+                n = fn_buckets.get((col, sb), 0)
+                if n:
+                    print(f"  tile col {col}: {sb} -> {n} FN")
     return 0
 
 

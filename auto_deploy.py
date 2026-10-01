@@ -27,8 +27,12 @@ from datetime import datetime
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 KAGGLE = "/home/pi/cam/bin/kaggle"
-MODEL = os.path.join(REPO, "shrimp_red_n.pt")
-BACKUP = MODEL + ".bak-v7"
+MODEL = os.path.join(REPO, "shrimp_red_8x1.pt")
+BACKUP = MODEL + ".bak"
+# Tiling profile to evaluate BOTH the baseline and the new model at. The new
+# model is trained at the 8x1 profile, so the baseline must be evaluated at the
+# same profile for an apples-to-apples F1 comparison (not the legacy 6x1).
+MODEL_CONFIG = "shrimp_red_8x1.pt"
 EVAL_IMAGES = os.path.join(REPO, "shrimp_dataset", "eval", "images")
 EVAL_LABELS = os.path.join(REPO, "shrimp_dataset", "eval", "labels")
 DIAG = os.path.join(REPO, "auto_deploy_diag.txt")
@@ -62,6 +66,7 @@ def eval_model(model_path: str) -> tuple:
     Returns (precision, recall, f1, full_output)."""
     rc, out = run([sys.executable, "eval_against_labels.py",
                    "--model", model_path,
+                   "--model-config", MODEL_CONFIG,
                    "--images", EVAL_IMAGES, "--labels", EVAL_LABELS])
     if rc != 0:
         raise RuntimeError(f"eval failed (rc={rc}) for {model_path}")
@@ -107,10 +112,16 @@ def main() -> int:
                     help="deploy if new F1 > baseline F1 + min_delta")
     ap.add_argument("--timeout", type=int, default=21600,
                     help="max seconds to wait for kernel completion (default 21600 = 6h)")
+    ap.add_argument("--model-out", default=MODEL,
+                    help="destination filename for the deployed best.pt "
+                         "(default: shrimp_red_n.pt; use shrimp_red_8x1.pt to "
+                         "deploy the new 8x1 model as a separate file)")
     args = ap.parse_args()
 
+    model_out = args.model_out
+    backup_out = model_out + ".bak"
     log(f"=== auto_deploy start: kernel={args.kernel} out_dir={args.out_dir} "
-        f"min_delta={args.min_delta} ===")
+        f"min_delta={args.min_delta} model_out={model_out} ===")
 
     # Step A: baseline eval of the currently deployed model
     log("Step A: eval current model (baseline)")
@@ -140,10 +151,11 @@ def main() -> int:
     if new_f1 > base_f1 + args.min_delta:
         log(f"Step E: new F1 {new_f1:.3f} > baseline {base_f1:.3f} + "
             f"{args.min_delta} -> DEPLOYING")
-        shutil.copy2(MODEL, BACKUP)
-        log(f"backed up current model to {BACKUP}")
-        shutil.copy2(best, MODEL)
-        log(f"copied {best} -> {MODEL}")
+        if os.path.exists(model_out):
+            shutil.copy2(model_out, backup_out)
+            log(f"backed up current model to {backup_out}")
+        shutil.copy2(best, model_out)
+        log(f"copied {best} -> {model_out}")
         rc, _ = run(["sudo", "systemctl", "restart", SERVICE], timeout=120)
         if rc != 0:
             raise RuntimeError(f"systemctl restart failed (rc={rc})")
