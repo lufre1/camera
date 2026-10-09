@@ -27,18 +27,18 @@ api = Api(app)
 
 # --- AI STATE VARIABLES ---
 ai_enabled = False
-current_model_name = "shrimp_red_8x1.pt"  # default model (2026-09-29: the 8x1@416
-                                          # fine-tune is now the live default)
+current_model_name = "shrimp_red_416.pt"  # default model (2026-10-02: the 416px
+                                          # random-crop fine-tune is now the live default)
 print(f"Loading initial YOLO model: {current_model_name}...")
 model = None  # YOLO(current_model_name)
 model_lock = Lock()  
 
 # --- Phase 1: shrimp tiled-detection state (see shrimp_tiled.py) ---
-SHRIMP_MODEL = "shrimp_red_8x1.pt"
+SHRIMP_MODEL = "shrimp_red_416.pt"
 # Any model with a tiling profile in shrimp_tiled.MODEL_CONFIGS is a shrimp
 # model: the tiled worker + overlay run for it, and set_config() picks the
 # matching tiling layout. Kept as a set so adding a new shrimp model (e.g.
-# shrimp_red_8x1.pt) automatically activates the shrimp pipeline for it.
+# shrimp_red_416.pt) automatically activates the shrimp pipeline for it.
 SHRIMP_MODELS = set(shrimp_tiled.MODEL_CONFIGS.keys())
 SHRIMP_TILED_ENABLED = True
 SHRIMP_DETECT_INTERVAL = 0.0   # no sleep between passes (continuous inference);
@@ -88,7 +88,7 @@ LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
 _REPO = os.path.dirname(os.path.abspath(__file__))
 EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
-NEW_MODEL_PATH = "shrimp_red_8x1.pt"   # latest (deployed) model
+NEW_MODEL_PATH = "shrimp_red_416.pt"   # latest (deployed) model
 OLD_MODEL_PATH = "shrimp_red_n.pt"     # 2nd-most-recent (legacy 6x1@512)
 _new_model = None          # lazily loaded YOLO for the "new" layer
 _new_model_lock = Lock()
@@ -464,7 +464,7 @@ HTML_PAGE = """
                     <option value="yolo11s.pt">Small (Slower)</option>
                     <option value="yolo11m.pt">Medium (Very Slow)</option>
                     <option value="shrimp_red_n.pt">Shrimp (Red/Dwarf, Fine-tuned)</option>
-                    <option value="shrimp_red_8x1.pt" selected>Shrimp 8x1 (Fine-tuned, 8 tiles)</option>
+                    <option value="shrimp_red_416.pt" selected>Shrimp 416px (Fine-tuned, random crops)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
@@ -1578,7 +1578,7 @@ def eval_annotated(name, layer):
         if not os.path.isfile(model_path):
             return f"model not found: {model_path}", 404
         # Tile each layer at its own true training config (old=6x1@512,
-        # new=8x1@416) so the before/after overlay is a fair comparison.
+        # new=416px@416) so the before/after overlay is a fair comparison.
         shrimp_tiled.set_config(os.path.basename(model_path))
         m = _get_old_model() if layer == "old" else _get_new_model()
         dets = shrimp_tiled.detect_tiled(m, img)
@@ -1659,7 +1659,7 @@ def switch_model():
     new_model_name = data.get('model')
 
     if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
-                          "shrimp_red_n.pt", "shrimp_red_8x1.pt"]:
+                          "shrimp_red_n.pt", "shrimp_red_416.pt"]:
         try:
             with model_lock:
                 print(f"Switching model to {new_model_name}...")
@@ -1831,15 +1831,19 @@ def shrimp_overlay():
               and current_model_name in SHRIMP_MODELS)
     with _shrimp_dets_lock:
         dets = list(_shrimp_dets) if active else []
-    # Key on the rounded boxes (not conf, which jitters every pass) so a still
-    # shrimp is a cache hit across polls.
-    key = tuple((int(d[2]), int(d[3]), int(d[4]), int(d[5])) for d in dets)
+    # Key on the rounded boxes AND conf so a still shrimp is a cache hit across
+    # polls but the drawn score stays fresh when the model's conf jitters.
+    key = tuple((int(d[2]), int(d[3]), int(d[4]), int(d[5]), round(d[0], 2))
+                for d in dets)
     with _shrimp_overlay_lock:
         if _shrimp_overlay_cache["key"] != key:
             boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
+            labels = [f"{shrimp_tiled.CLASS_NAMES.get(int(d[1]), str(int(d[1])))} {d[0]:.2f}"
+                      for d in dets]
             base = np.zeros((STREAM_H, STREAM_W, 3), dtype=np.uint8)
             overlay = shrimp_tiled.annotate_boxes(
-                base, boxes, (0, 0, 255), label_prefix="", transparent=True)
+                base, boxes, (0, 0, 255), label_prefix="", transparent=True,
+                labels=labels)
             ok, buf = cv2.imencode(".png", overlay)
             _shrimp_overlay_cache["key"] = key
             _shrimp_overlay_cache["png"] = buf.tobytes() if ok else None

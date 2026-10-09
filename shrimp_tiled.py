@@ -23,11 +23,11 @@ import cv2
 import numpy as np
 
 # ---------- Tunable config (edit these to match your tank) ----------
-# The shrimp skims the tank floor (bottom of the frame, user-confirmed).
-# Restricting the ROI to the bottom ~40% of the frame drops the top-half
-# false positives for free AND raises effective per-tile resolution where
-# the shrimp actually is (tiles are upscaled to IMGSZ).
-ROI_TL = (0.0, 0.60)     # top-left of detection region, fraction of frame (x, y)
+# The shrimp roam the lower ~70% of the frame (2026-10-01: the old "skims the
+# tank floor" assumption limited the ROI to the bottom 40%, which cropped out
+# shrimps that had moved up to y~0.40-0.58 and silently hid them from
+# detection). ROI now covers y in [0.30, 1.0] so those shrimps are in view.
+ROI_TL = (0.0, 0.30)     # top-left of detection region, fraction of frame (x, y)
 ROI_BR = (1.0, 1.0)      # bottom-right of detection region, fraction of frame (x, y)
 TILE_COLS = 8            # tiles across (2026-09-29: 6->8 shrinks tiles to
                          # ~320-400px wide, upscaled ~1.3x to fit 416, giving
@@ -36,10 +36,11 @@ TILE_COLS = 8            # tiles across (2026-09-29: 6->8 shrinks tiles to
                          # ~2s cadence / 2.5s hold budget. pack_dataset.py tiles
                          # identically, so a retrain is needed to keep training
                          # inputs aligned with this inference tiling.)
-TILE_ROWS = 1            # tiles down (2026-09-26: 2->1 halves the pass to ~1.6 s
-                         # so the live cadence can drop to ~2 s for snappier
-                         # tracking; the shrimp skims the bottom strip, so one
-                         # row of full-ROI-height tiles still covers it)
+TILE_ROWS = 2            # tiles down (2026-10-01: 1 -> 2 when the ROI was widened
+                         # to y=[0.30,1.0]; the taller ROI needs a second row so
+                         # per-tile resolution stays high enough for the small
+                         # shrimp. 8x2 @ 416 keeps the shrimp large enough to
+                         # detect (verified on live frames).)
 TILE_OVERLAP = 0.10      # fraction of a tile size used as overlap
                          # (2026-10-01: 0.25 -> 0.10 to cut redundant pixels on
                          # the CPU path; per-tile resolution is unchanged so no
@@ -123,7 +124,7 @@ MOTION_GATE_TINY_MAX = 40    # boxes with min-side < this skip the motion gate
 # 2026-09-29 eval sweep: lowering the small40-80 tier (0.20) added FPs with no
 # recall gain on the held-out set, so only the tiny<40 tier gets relief (the
 # eval set has no tiny boxes, so this is neutral there but targets live
-# back-of-tank shrimp). The 8x1 tiling's extra background FPs are suppressed
+# back-of-tank shrimp). The 8x2 tiling's extra background FPs are suppressed
 # live by the motion gate + static-FP registry (the stateless eval overstates
 # them).
 CONF_BY_SIZE = [             # (min_side_max, conf): for boxes with min-side < min_side_max
@@ -138,32 +139,36 @@ CONF_MIN = min(c for _, c in CONF_BY_SIZE)   # lowest threshold used at inferenc
 # the model by filename, so tiling params are keyed by model name. set_config()
 # writes the active profile onto the module globals above, so detect_tiled /
 # update / _tiles / _conf_for work unchanged. The module-global defaults above
-# are the 8x1 profile (the forward path); eval/CLI/pack default to it.
+# are the 416px profile (the forward path); eval/CLI/pack default to it.
 MODEL_CONFIGS = {
     # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 (true to its training).
     "shrimp_red_n.pt": dict(
-        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
-        TILE_COLS=6, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=512,
+        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
+        TILE_COLS=6, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=512,
         CONF_BY_SIZE=[(40, 0.22), (float("inf"), 0.25)],
         MOTION_GATE_TINY_MAX=40,
     ),
-    # New 8x1 model: trained at 8x1 @ IMGSZ 416 (matches the live default).
+    # 416px model: trained on random crops at the 8x2 tile scale @ IMGSZ 416
+    # (matches the live default). The 8x2 grid covers the full ROI
+    # (y=[0.30,1.0]) with 8 columns x 2 rows; training crops are the same
+    # native size so train/infer scale matches. Named by its per-crop network
+    # resolution (416px).
     # CONF_BY_SIZE tuned 2026-09-30 via sweep_conf.py on the eval split:
     # tiny<40 -> 0.25, else -> 0.15 (F1 0.704 -> 0.716).
-    "shrimp_red_8x1.pt": dict(
-        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
-        TILE_COLS=8, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=416,
+    "shrimp_red_416.pt": dict(
+        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
+        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=416,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         MOTION_GATE_TINY_MAX=40,
     ),
 }
-DEFAULT_MODEL_CONFIG = "shrimp_red_8x1.pt"
+DEFAULT_MODEL_CONFIG = "shrimp_red_416.pt"
 
 
 def set_config(model_name):
     """Apply the tiling profile for a model filename onto the module globals.
 
-    Unknown model names fall back to the default (8x1) profile and log a
+    Unknown model names fall back to the default (416px) profile and log a
     warning, so a new model file never silently runs with a stale layout.
     """
     global ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP, IMGSZ
@@ -519,13 +524,17 @@ def annotate(img, dets, names=None):
     return out
 
 
-def annotate_boxes(img, boxes, color, label_prefix="", transparent=False):
+def annotate_boxes(img, boxes, color, label_prefix="", transparent=False, labels=None):
     """Draw a list of [x1, y1, x2, y2] pixel boxes in a given BGR color.
 
     Used for overlay layers (old/new model predictions, ground truth) on the
     eval viewer. If transparent=True, returns a 4-channel BGRA image with the
     boxes drawn and everything else fully transparent (for stacking over a
     base image). Otherwise draws on a copy of img.
+
+    labels (optional): a per-box label string (parallel to boxes) drawn above
+    each box, e.g. the prediction score. When given, it takes precedence over
+    the shared label_prefix for that box.
     """
     if boxes is None:
         boxes = []
@@ -542,15 +551,16 @@ def annotate_boxes(img, boxes, color, label_prefix="", transparent=False):
     W = out.shape[1]
     thickness = max(2, W // 400)          # 6px at 2560 -> ~2px at 800 display
     font_scale = max(0.6, W / 2000.0)     # 1.28 at 2560
-    for x1, y1, x2, y2 in boxes:
+    for i, (x1, y1, x2, y2) in enumerate(boxes):
         cv2.rectangle(out, (int(x1), int(y1)), (int(x2), int(y2)), color, thickness)
         if mask is not None:
             cv2.rectangle(mask, (int(x1), int(y1)), (int(x2), int(y2)), 255, thickness)
-        if label_prefix:
-            cv2.putText(out, label_prefix, (int(x1), max(0, int(y1) - 8)),
+        label = labels[i] if labels is not None and i < len(labels) else label_prefix
+        if label:
+            cv2.putText(out, label, (int(x1), max(0, int(y1) - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, thickness)
             if mask is not None:
-                cv2.putText(mask, label_prefix, (int(x1), max(0, int(y1) - 8)),
+                cv2.putText(mask, label, (int(x1), max(0, int(y1) - 8)),
                             cv2.FONT_HERSHEY_SIMPLEX, font_scale, 255, thickness)
     if mask is not None:
         out[:, :, 3] = mask

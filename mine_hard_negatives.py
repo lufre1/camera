@@ -30,12 +30,15 @@ import argparse
 import glob
 import json
 import os
+import random
 
 import cv2
 from ultralytics import YOLO
 
 import shrimp_tiled
 import pack_dataset
+
+SEED = 42
 
 MATCH_IOU = 0.5   # a detection is an FP if its best GT IoU is below this
 
@@ -71,7 +74,7 @@ def main(argv=None) -> int:
     ap.add_argument("--tile-config", default=None,
                     help="tiling profile (a key of shrimp_tiled.MODEL_CONFIGS) to "
                          "tile at; defaults to --model. Use the TARGET model's "
-                         "profile (e.g. shrimp_red_8x1.pt) so mined tiles match "
+                         "profile (e.g. shrimp_red_416.pt) so mined tiles match "
                          "the training layout even when mining with a different "
                          "detection model.")
     ap.add_argument("--source", default="labels",
@@ -124,7 +127,8 @@ def main(argv=None) -> int:
         if img is None:
             print(f"unreadable: {img_path}")
             continue
-        for ti, (tile, rows) in enumerate(pack_dataset._tile_frame(img, label_path)):
+        for ti, (tile, rows) in enumerate(
+                pack_dataset._sample_crops(img, label_path, random.Random(SEED))):
             th, tw = tile.shape[:2]
             gt_boxes = _parse_gt_rows(rows, tw, th)
             r = model(tile, imgsz=shrimp_tiled.IMGSZ,

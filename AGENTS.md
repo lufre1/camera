@@ -8,22 +8,30 @@ gate + static-FP registry), dataset labeling via the dashboard at `/label`,
 packaging via `pack_dataset.py`, fine-tuning via the Kaggle kernel
 `lufre1/shrimp-yolo-finetune-v2` (source: `notebooks/shrimp/push_v2/`).
 
-## Per-model tiling config (2026-09-29)
+## Per-model tiling config + random-crop training sampler (2026-10-02)
 
 Each shrimp model must be tiled at the layout/resolution it was TRAINED at,
 or train/infer mismatch silently degrades detection (this is how the legacy
-model got swept to 416 while trained at 512).
+model got swept to 416 while trained at 512, and how the 8x1 model produced
+confident left/right FPs when run at 8x2).
 
 - `shrimp_tiled.MODEL_CONFIGS` maps model filename -> (TILE_COLS, TILE_ROWS,
-  IMGSZ): `shrimp_red_n.pt` = 6x1 @ 512 (legacy), `shrimp_red_8x1.pt` =
-  8x1 @ 416. `shrimp_tiled.set_config(model_name)` applies a profile to the
-  module globals; unknown models fall back to the default
-  (`shrimp_red_8x1.pt`) with a warning.
+  IMGSZ): `shrimp_red_n.pt` = 6x2 @ 512 (legacy), `shrimp_red_416.pt` =
+  8x2 @ 416 (current). Models are named by their per-crop network resolution
+  (416px), not the grid. `shrimp_tiled.set_config(model_name)` applies a
+  profile to the module globals; unknown models fall back to the default
+  (`shrimp_red_416.pt`) with a warning.
+- **Training data is NOT a fixed grid.** `pack_dataset.py` samples random
+  crops at the live tiler's tile scale (8x2 @416 -> 320x504 native, resized
+  to 416): 90% of crops are anchored on a shrimp (positive), 10% are empty
+  background (negative). `CROPS_PER_FRAME=8`, `POSITIVE_P=0.90`. Inference
+  keeps the full-coverage 8x2 grid at the same crop scale so train/infer
+  match. `mine_hard_negatives.py` uses the same `_sample_crops` sampler.
 - `optimized_stream.py` calls `set_config()` on model switch / lazy load;
   `SHRIMP_MODELS` is derived from `MODEL_CONFIGS` keys.
 - Keep every tool honest about the profile: `eval_against_labels.py
-  --model-config`, `pack_dataset.py --model` (packs tiles at that model's
-  layout; output folder `shrimp_in_domain_<stem>`, Kaggle slug
+  --model-config`, `pack_dataset.py --model` (packs random crops at that
+  model's layout; output folder `shrimp_in_domain_<stem>`, Kaggle slug
   `shrimp-in-domain-<stem-with-hyphens>`), `auto_deploy.py --model-out`
   (deploy new best.pt to a named file instead of overwriting the legacy).
 - When adding a model: add its `MODEL_CONFIGS` entry, pack a dataset at its
@@ -57,15 +65,15 @@ unaffected.
 ## Hard-negative mining (2026-09-29)
 
 Static-tank FPs (eval `--bucket` showed them at cols 4-5, x~1600) are fought
-by mining the model's own false positives as empty-label training tiles.
+by mining the model's own false positives as empty-label training crops.
 
 - `mine_hard_negatives.py --model <detector> --tile-config <target profile>`:
-  tiles every labeled frame like the live tiler, flags detections with best
-  GT IoU < 0.5 as FPs, dedups by location (IoU >= 0.5), caps at 50
-  locations, writes `shrimp_mined_neg/<tile-stem>/train/{images,labels}/`
-  + `mined_report.json`.
-- `pack_dataset.py --mine-negatives <detector>` runs the miner (tiling at
-  `--model`'s profile) and merges the mined tiles into the TRAIN split only.
+  samples random crops from every labeled frame (same `_sample_crops` sampler
+  as pack_dataset), flags detections with best GT IoU < 0.5 as FPs, dedups by
+  location (IoU >= 0.5), caps at 50 locations, writes
+  `shrimp_mined_neg/<model-stem>/train/{images,labels}/` + `mined_report.json`.
+- `pack_dataset.py --mine-negatives <detector>` runs the miner (sampling at
+  `--model`'s profile) and merges the mined crops into the TRAIN split only.
 - **TRAP**: mined negatives must never reach val/eval — leakage inflates
   metrics. `build()` only merges into train; don't "fix" that.
 - Re-mine after each retrain (the new model's FPs are different); one pass

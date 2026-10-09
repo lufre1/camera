@@ -82,7 +82,7 @@ def main():
                     help="model path(s) to sweep")
     ap.add_argument("--images", default="shrimp_dataset/eval/images")
     ap.add_argument("--labels", default="shrimp_dataset/eval/labels")
-    ap.add_argument("--model-config", default="shrimp_red_8x1.pt",
+    ap.add_argument("--model-config", default="shrimp_red_416.pt",
                     help="tiling profile to evaluate at")
     args = ap.parse_args()
 

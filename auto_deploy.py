@@ -27,12 +27,12 @@ from datetime import datetime
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 KAGGLE = "/home/pi/cam/bin/kaggle"
-MODEL = os.path.join(REPO, "shrimp_red_8x1.pt")
+MODEL = os.path.join(REPO, "shrimp_red_416.pt")
 BACKUP = MODEL + ".bak"
 # Tiling profile to evaluate BOTH the baseline and the new model at. The new
-# model is trained at the 8x1 profile, so the baseline must be evaluated at the
+# model is trained at the 416px profile, so the baseline must be evaluated at the
 # same profile for an apples-to-apples F1 comparison (not the legacy 6x1).
-MODEL_CONFIG = "shrimp_red_8x1.pt"
+MODEL_CONFIG = "shrimp_red_416.pt"
 EVAL_IMAGES = os.path.join(REPO, "shrimp_dataset", "eval", "images")
 EVAL_LABELS = os.path.join(REPO, "shrimp_dataset", "eval", "labels")
 DIAG = os.path.join(REPO, "auto_deploy_diag.txt")
@@ -114,8 +114,8 @@ def main() -> int:
                     help="max seconds to wait for kernel completion (default 21600 = 6h)")
     ap.add_argument("--model-out", default=MODEL,
                     help="destination filename for the deployed best.pt "
-                         "(default: shrimp_red_n.pt; use shrimp_red_8x1.pt to "
-                         "deploy the new 8x1 model as a separate file)")
+                         "(default: shrimp_red_n.pt; use shrimp_red_416.pt to "
+                         "deploy the new 416px model as a separate file)")
     args = ap.parse_args()
 
     model_out = args.model_out

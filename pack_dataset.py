@@ -2,9 +2,10 @@
 """Pack the labeled in-domain shrimp dataset into a Kaggle-ready folder.
 
 Reads shrimp_dataset/raw/*.jpg + shrimp_dataset/labels/*.txt (label with no
-valid lines = negative), crops each frame to the detection ROI and tiles it
-exactly like the live tiler (shrimp_tiled._tiles: 8x1, 25% overlap) at the
-inference resolution, re-projecting labels into tile coordinates. Splits
+valid lines = negative), crops each frame to the detection ROI and samples
+random crops (90% anchored on a shrimp, 10% empty background) at the same
+native size as the live tiler's tiles (shrimp_tiled._tiles: 8x2) at the
+inference resolution, re-projecting labels into crop coordinates. Splits
 80/20 stratified on (illumination modality x positive/negative) so the val
 split contains all lighting conditions (dim + bright) and both classes, and
 writes shrimp_in_domain/{train,val}/{images,labels} + dataset_metadata.json.
@@ -48,6 +49,27 @@ TARGET = (shrimp_tiled.IMGSZ, shrimp_tiled.IMGSZ)
 SEED = 42
 MIN_POSITIVES = 20
 KAGGLE = "/home/pi/cam/bin/kaggle"
+
+# Random-crop sampler (2026-10-02): instead of a fixed grid, training crops are
+# sampled randomly at the same native size as the live tiler's tiles, so
+# train/infer scale matches (AGENTS.md contract). CROP_W/H are the grid tile
+# dimensions for the active model config (8x2 @416 over ROI y=[0.30,1.0] ->
+# 320x504 native ROI px), resized to TARGET for the network.
+CROPS_PER_FRAME = 8          # random crops sampled per labeled frame
+POSITIVE_P = 0.90            # probability a sampled crop is anchored on a shrimp
+                             # (the remaining 0.10 are empty background crops)
+CROP_JITTER = 0.15           # fraction of crop size to jitter a positive crop
+                             # around its anchor box (keeps the box fully inside)
+
+
+def _crop_size():
+    """Native (ROI-px) crop size = the live tiler's grid tile size for the
+    active model config, so training crops match inference tile scale."""
+    H, W = 1440, 2560  # stream resolution (matches optimized_stream STREAM_H/W)
+    x0, y0 = int(W * shrimp_tiled.ROI_TL[0]), int(H * shrimp_tiled.ROI_TL[1])
+    x1, y1 = int(W * shrimp_tiled.ROI_BR[0]), int(H * shrimp_tiled.ROI_BR[1])
+    rw, rh = x1 - x0, y1 - y0
+    return rw // shrimp_tiled.TILE_COLS, rh // shrimp_tiled.TILE_ROWS
 
 # Illumination modality buckets (mean frame brightness) used to stratify the
 # val split so it contains all lighting conditions (dim + bright).
@@ -159,66 +181,91 @@ def carve_eval(items, frac=0.10, force=False):
     print(f"carved {moved} frames into {EVAL}")
 
 
-def _tile_frame(img, label_path):
-    """Tile a full frame exactly like the live tiler and re-project labels.
+def _sample_crops(img, label_path, rng):
+    """Sample random training crops from a frame and re-project labels.
 
-    Crops to the ROI (shrimp_tiled.ROI_TL/ROI_BR), splits into the same tiles
-    as shrimp_tiled._tiles(), and for each tile returns (tile_img, tile_labels)
-    where tile_labels is a list of YOLO rows ('0 cx cy w h', normalized to the
-    tile) for boxes whose center falls inside the tile (clipped to tile bounds).
-    Boxes centered above the ROI are dropped — the live tiler never sees them.
-
-    Returns a list of (tile_image, [label_rows]) — one per tile, including
-    empty (negative) tiles so the model learns to reject background.
+    Crops to the ROI (shrimp_tiled.ROI_TL/ROI_BR) and samples CROPS_PER_FRAME
+    random crops of the live tiler's tile size (so train/infer scale matches).
+    Each crop is, with probability POSITIVE_P, anchored on a randomly-chosen
+    shrimp box (jittered so the box stays fully inside the crop) -> a positive
+    crop; otherwise it is a random position overlapping no box -> an empty
+    (negative) crop. Returns a list of (crop_image, [label_rows]) where each
+    label row is YOLO format ('0 cx cy w h', normalized to the crop) for boxes
+    whose center falls inside the crop (clipped to crop bounds).
     """
     H, W = img.shape[:2]
     x0, y0 = int(W * shrimp_tiled.ROI_TL[0]), int(H * shrimp_tiled.ROI_TL[1])
     x1, y1 = int(W * shrimp_tiled.ROI_BR[0]), int(H * shrimp_tiled.ROI_BR[1])
     roi = img[y0:y1, x0:x1]
     rh, rw = roi.shape[:2]
+    cw, ch = _crop_size()
+    cw, ch = min(cw, rw), min(ch, rh)
 
-    # Parse full-frame normalized labels -> pixel boxes (class 0).
+    # Parse full-frame normalized labels -> ROI-pixel boxes (class 0).
     boxes = []
     if os.path.exists(label_path):
         for line in open(label_path):
             p = line.split()
             if len(p) >= 5:
                 _, cx, cy, w, h = (float(v) for v in p[:5])
-                boxes.append(((cx - w / 2) * W, (cy - h / 2) * H,
-                              (cx + w / 2) * W, (cy + h / 2) * H))
+                boxes.append(((cx - w / 2) * W - x0, (cy - h / 2) * H - y0,
+                              (cx + w / 2) * W - x0, (cy + h / 2) * H - y0))
 
-    out = []
-    for tx0, ty0, tx1, ty1 in shrimp_tiled._tiles(
-            rw, rh, shrimp_tiled.TILE_COLS, shrimp_tiled.TILE_ROWS,
-            shrimp_tiled.TILE_OVERLAP):
-        tile = roi[ty0:ty1, tx0:tx1]
-        th, tw = tile.shape[:2]
-        # Re-project boxes whose center falls inside this tile.
+    def _rows_for(cx0, cy0):
+        """Re-project boxes whose center falls inside the crop at (cx0, cy0)."""
         rows = []
         for (bx1, by1, bx2, by2) in boxes:
-            cx = (bx1 + bx2) / 2.0 - x0
-            cy = (by1 + by2) / 2.0 - y0
-            if not (tx0 <= cx < tx1 and ty0 <= cy < ty1):
+            bcx = (bx1 + bx2) / 2.0
+            bcy = (by1 + by2) / 2.0
+            if not (cx0 <= bcx < cx0 + cw and cy0 <= bcy < cy0 + ch):
                 continue
-            # Clip to tile bounds, then normalize to tile w/h (tile-relative).
-            l = max(tx0, bx1 - x0) - tx0
-            t = max(ty0, by1 - y0) - ty0
-            r = min(tx1, bx2 - x0) - tx0
-            b = min(ty1, by2 - y0) - ty0
+            l = max(cx0, bx1) - cx0
+            t = max(cy0, by1) - cy0
+            r = min(cx0 + cw, bx2) - cx0
+            b = min(cy0 + ch, by2) - cy0
             if r - l < 2 or b - t < 2:
                 continue
-            rows.append(f"0 {(l + r) / 2 / tw:.6f} {(t + b) / 2 / th:.6f} "
-                        f"{(r - l) / tw:.6f} {(b - t) / th:.6f}")
-        out.append((tile, rows))
+            rows.append(f"0 {(l + r) / 2 / cw:.6f} {(t + b) / 2 / ch:.6f} "
+                        f"{(r - l) / cw:.6f} {(b - t) / ch:.6f}")
+        return rows
+
+    def _overlaps(cx0, cy0):
+        for (bx1, by1, bx2, by2) in boxes:
+            if not (bx2 <= cx0 or bx1 >= cx0 + cw
+                    or by2 <= cy0 or by1 >= cy0 + ch):
+                return True
+        return False
+
+    out = []
+    for _ in range(CROPS_PER_FRAME):
+        if boxes and rng.random() < POSITIVE_P:
+            # Positive: anchor on a random shrimp box, jitter so it stays inside.
+            bx1, by1, bx2, by2 = boxes[rng.randrange(len(boxes))]
+            bcx, bcy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+            jx = cw * CROP_JITTER
+            jy = ch * CROP_JITTER
+            cx0 = min(max(bcx - cw / 2 + rng.uniform(-jx, jx), 0), rw - cw)
+            cy0 = min(max(bcy - ch / 2 + rng.uniform(-jy, jy), 0), rh - ch)
+        else:
+            # Negative: random position overlapping no box (retry a few times).
+            cx0 = cy0 = 0
+            for _ in range(20):
+                cx0 = rng.randrange(0, rw - cw + 1)
+                cy0 = rng.randrange(0, rh - ch + 1)
+                if not _overlaps(cx0, cy0):
+                    break
+        crop = roi[int(cy0):int(cy0) + ch, int(cx0):int(cx0) + cw]
+        out.append((crop, _rows_for(cx0, cy0)))
     return out
 
 
 def build(items, out=OUT, dataset_id="shrimp-in-domain",
           title="Shrimp In-Domain (tank wide-shot, tiled)",
           desc=("In-domain frames from the tank camera, cropped to the "
-                "detection ROI and tiled exactly like the live tiler "
-                "(8x1, 25% overlap) at the inference resolution. YOLO "
-                "class 0 = red_shrimp; empty label file = negative tile "
+                "detection ROI and sampled as random crops (90% anchored on a "
+                "shrimp, 10% empty background) at the 8x2 tile scale at the "
+                "inference resolution. YOLO "
+                "class 0 = red_shrimp; empty label file = negative crop "
                 "(no shrimp)."),
           mined_dir=None):
     """Build the packed dataset.
@@ -275,7 +322,7 @@ def build(items, out=OUT, dataset_id="shrimp-in-domain",
         for i, (stem, img, lf, im) in enumerate(group):
             split_of[stem] = "val" if i < n_val else "train"
 
-    # Write tiles in shuffled order so the on-disk train/val folders are not
+    # Write crops in shuffled order so the on-disk train/val folders are not
     # chronological (consecutive frames from the same capture burst would
     # otherwise cluster together). The split assignment above is already
     # day/modality/class-stratified; this only randomizes the write order.
@@ -286,10 +333,10 @@ def build(items, out=OUT, dataset_id="shrimp-in-domain",
         im = cv2.imread(img)
         if im is None:
             continue
-        for ti, (tile, rows) in enumerate(_tile_frame(im, lf)):
+        for ti, (crop, rows) in enumerate(_sample_crops(im, lf, rng)):
             base = os.path.splitext(os.path.basename(img))[0]
             name = f"{base}_t{ti}.jpg"
-            cv2.imwrite(os.path.join(out, split, "images", name), tile,
+            cv2.imwrite(os.path.join(out, split, "images", name), crop,
                         [cv2.IMWRITE_JPEG_QUALITY, 85])
             with open(os.path.join(out, split, "labels",
                                    os.path.splitext(name)[0] + ".txt"), "w") as f:
@@ -414,11 +461,11 @@ def main():
                     help="push the dataset(s) to Kaggle with the kaggle CLI")
     ap.add_argument("--weights", action="store_true",
                     help="also package shrimp_red_n.pt as the v1-weights dataset")
-    ap.add_argument("--model", default="shrimp_red_8x1.pt",
+    ap.add_argument("--model", default="shrimp_red_416.pt",
                     help="model whose tiling profile to pack for (a key of "
                          "shrimp_tiled.MODEL_CONFIGS); sets the tile layout + "
                          "resolution so training inputs match that model's "
-                         "inference. Default: shrimp_red_8x1.pt (8x1@416).")
+                         "inference. Default: shrimp_red_416.pt (416px).")
     ap.add_argument("--out", default=None,
                     help="output folder for the packed dataset (default: "
                          "shrimp_in_domain_<model-stem>)")
@@ -438,11 +485,12 @@ def main():
     dataset_id = f"shrimp-in-domain-{model_stem.replace('_', '-')}"
     title = f"Shrimp In-Domain ({model_stem}, tiled)"
     desc = (f"In-domain frames from the tank camera, cropped to the detection "
-            f"ROI and tiled exactly like the live tiler "
+            f"ROI and sampled as random crops (90% anchored on a shrimp, 10% "
+            f"empty background) at the live tiler's tile scale "
             f"({shrimp_tiled.TILE_COLS}x{shrimp_tiled.TILE_ROWS}, "
             f"{int(shrimp_tiled.TILE_OVERLAP * 100)}% overlap) at the inference "
             f"resolution ({shrimp_tiled.IMGSZ}). YOLO class 0 = red_shrimp; "
-            f"empty label file = negative tile (no shrimp).")
+            f"empty label file = negative crop (no shrimp).")
 
     items = collect()
     n_pos = sum(1 for *_, p in items.values() if p)

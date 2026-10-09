@@ -199,14 +199,14 @@ if IN_DOMAIN is None:
                 z.extractall(IN_DOMAIN)
             print("EXTRACTED:", zp, "->", IN_DOMAIN)
 if IN_DOMAIN is None:
-    if _download_dataset("lufre1/shrimp-in-domain-shrimp-red-8x1",
+    if _download_dataset("lufre1/shrimp-in-domain-shrimp-red-416",
                          "/kaggle/working/in_domain") \
        and os.path.isdir("/kaggle/working/in_domain/train/images"):
         IN_DOMAIN = "/kaggle/working/in_domain"
 if IN_DOMAIN is None:
     raise SystemExit(
         "In-domain dataset not found (attached inputs listed above). Fix: "
-        "Add Input -> Datasets -> lufre1/shrimp-in-domain-shrimp-red-8x1 "
+        "Add Input -> Datasets -> lufre1/shrimp-in-domain-shrimp-red-416 "
         "in the notebook UI.")
 print("IN_DOMAIN:", IN_DOMAIN)
 

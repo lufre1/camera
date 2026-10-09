@@ -52,7 +52,7 @@ def run_stateless(model, img):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="shrimp_red_8x1.pt")
+    ap.add_argument("--model", default="shrimp_red_416.pt")
     ap.add_argument("--clip", default=None,
                     help="clip dir with images/ + labels/ (from capture_clip.py)")
     ap.add_argument("--images", default=None, help="override images dir")
