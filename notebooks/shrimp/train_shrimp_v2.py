@@ -22,15 +22,23 @@
 # shrimp_red_8x1.pt model. Augmentations: mosaic + copy_paste enabled for
 # small-object density, mild degrees, lr0=0.005 + cos_lr to stabilize the tail.
 #
+# v5 (2026-10-15): two-class model (red_shrimp + snail contrast class) and an
+# extended shrimp pool. Adds a second out-of-domain Roboflow dataset
+# (aquarium-shrimp-detection-caridina_neocaridina v2, 10k imgs) alongside v11,
+# both remapped to class 0. The in-domain tank data now carries class 1 (snail)
+# so the model learns to distinguish shrimp from the tank snail. Fine-tunes
+# from the currently deployed shrimp_red_416.pt (shrimp-weights-416 dataset)
+# instead of the stale v1 weights.
+#
 # --- Kaggle setup (one-time) ------------------------------------------------
 # A) Upload your labeled in-domain data as a Kaggle Dataset with this layout:
-#      shrimp-in-domain/
+#      shrimp-in-domain-shrimp-snail-416/
 #        train/images/*.jpg   train/labels/*.txt
-#        val/images/*.jpg     val/labels/*.txt        (YOLO format, class 0)
-#    (Create it via `kaggle datasets create -p shrimp-in-domain` or the Kaggle
-#     UI; images/labels subfolders directly under the dataset root.)
+#        val/images/*.jpg     val/labels/*.txt   (YOLO: class 0=red_shrimp, 1=snail)
+#    (Create it via `kaggle datasets create -p shrimp_in_domain_shrimp_snail_416`
+#     or the Kaggle UI; images/labels subfolders directly under the dataset root.)
 # B) Upload the current model weights as a Kaggle Dataset file:
-#      shrimp-weights-v1/best.pt
+#      shrimp-weights-416/best.pt   (best.pt = the deployed shrimp_red_416.pt)
 # C) Attach BOTH datasets to this notebook (Add Input -> Datasets).
 # D) Set ROBOFLOW_API_KEY as a Kaggle notebook Secret (same as v1).
 # -----------------------------------------------------------------------------
@@ -59,52 +67,46 @@ if not ROBOFLOW_API_KEY:
 from roboflow import Roboflow
 
 WORKSPACE = "dee-dee-b9kev"
-PROJECT = "dwarf-shrimp-detection-dataset"
-VERSION = 11
+# Two out-of-domain shrimp datasets, both from the same author/species family:
+#   - dwarf-shrimp-detection-dataset v11 (the original, 13 species -> class 0)
+#   - aquarium-shrimp-detection-caridina_neocaridina v2 (10k imgs, same 13
+#     species -> class 0) — added 2026-10-15 to extend the shrimp pool.
+# Both are remapped to class 0 (red_shrimp); the in-domain tank data carries
+# class 1 (snail) for the contrast class.
+RF_DATASETS = [
+    ("dwarf-shrimp-detection-dataset", 11),
+    ("aquarium-shrimp-detection-caridina_neocaridina", 2),
+]
 
-rf = Roboflow(api_key=ROBOFLOW_API_KEY)
-project = rf.workspace(WORKSPACE).project(PROJECT)
-project.version(VERSION).download("yolov8")
-
-cands = glob.glob(os.path.join("/kaggle/working", "**", "data.yaml"), recursive=True)
-if not cands:
-    raise SystemExit("Could not find the downloaded data.yaml")
-yaml_path = cands[0]
-ds_root = os.path.dirname(yaml_path)
-print("ROBOFLOW_DS:", ds_root)
-
-# Remap all classes to a single class 0 'red_shrimp' (same as v1)
 import yaml
 
-def remap_label(path: str) -> None:
+def remap_label(path: str, cls: int = 0) -> None:
+    """Rewrite every label row's class id to cls (default 0 = red_shrimp)."""
     out = []
     for line in open(path):
         parts = line.split()
         if len(parts) >= 5:
-            parts[0] = "0"
+            parts[0] = str(cls)
             out.append(" ".join(parts))
     with open(path, "w") as f:
         f.write("\n".join(out) + "\n")
 
-with open(yaml_path) as f:
-    cfg = yaml.safe_load(f)
+def _split_dirs(cfg, ds_root, key):
+    """Return (images_dir, labels_dir) for a data.yaml split key, or (None, None).
 
-# Resolve the actual split image/label directories from data.yaml. Roboflow's
-# yolov8 download writes `train`/`val`/`test` keys (often relative, e.g.
-# '../train/images') plus a `path` field pointing at the real dataset root.
-# The relative keys are unreliable (they resolve against the working dir, not
-# the data.yaml location), so we resolve splits against `path` (or ds_root as
-# a fallback) and strip any leading '../' — this is where the files actually
-# live (path/train/images). This exact bug zeroed the v11 merge in the 09-26
-# run and again in the 09-28 rerun.
-def _split_dirs(key):
-    """Return (images_dir, labels_dir) for a data.yaml split key, or (None, None)."""
+    Resolves the actual split image/label directories from a Roboflow data.yaml.
+    Roboflow's yolov8 download writes `train`/`val`/`test` keys (often relative,
+    e.g. '../train/images') plus a `path` field pointing at the real dataset
+    root. The relative keys are unreliable (they resolve against the working
+    dir, not the data.yaml location), so we resolve splits against `path` (or
+    ds_root as a fallback) and strip any leading '../' — this is where the
+    files actually live (path/train/images). This exact bug zeroed the v11
+    merge in the 09-26 run and again in the 09-28 rerun.
+    """
     base = cfg.get("path") or ds_root
     if not os.path.isabs(base):
         base = os.path.normpath(os.path.join(ds_root, base))
-    # Candidate bases: the data.yaml `path`, then the data.yaml's own dir.
     bases = [base, ds_root]
-    # The split key may be absolute, relative with '../', or a bare name.
     key_val = cfg.get(key)
     cands = []
     if key_val:
@@ -114,7 +116,6 @@ def _split_dirs(key):
             bare = os.path.normpath(key_val.lstrip("./"))
             for b in bases:
                 cands.append(os.path.normpath(os.path.join(b, bare)))
-    # Also try the plain <base>/<split>/images layout directly.
     for b in bases:
         cands.append(os.path.normpath(os.path.join(b, key, "images")))
     for p in cands:
@@ -125,30 +126,42 @@ def _split_dirs(key):
                 return os.path.join(p, "images"), os.path.join(p, "labels")
     return None, None
 
-# Map Roboflow's split names to the ones the merge uses.
-V11_DIRS = {}
-for rf_split, merge_split in (("train", "train"), ("valid", "train"), ("test", "test")):
-    img_dir, lbl_dir = _split_dirs(rf_split)
-    if img_dir and lbl_dir:
-        V11_DIRS[merge_split] = (img_dir, lbl_dir)
-        n = len(glob.glob(os.path.join(lbl_dir, "*.txt")))
-        print(f"v11 split '{rf_split}' -> {merge_split}: {img_dir} ({n} labels)")
-    else:
-        print(f"v11 split '{rf_split}': NOT FOUND (key={cfg.get(rf_split)!r})")
+def download_rf(project_name, version):
+    """Download a Roboflow dataset (yolov8 format), remap all classes to 0, and
+    return {merge_split: (images_dir, labels_dir)} for train/valid/test."""
+    rf = Roboflow(api_key=ROBOFLOW_API_KEY)
+    project = rf.workspace(WORKSPACE).project(project_name)
+    project.version(version).download("yolov8")
+    cands = glob.glob(os.path.join("/kaggle/working", "**", "data.yaml"), recursive=True)
+    if not cands:
+        raise SystemExit(f"Could not find data.yaml for {project_name}")
+    yaml_path = cands[0]
+    ds_root = os.path.dirname(yaml_path)
+    print(f"ROBOFLOW_DS ({project_name} v{version}):", ds_root)
+    with open(yaml_path) as f:
+        cfg = yaml.safe_load(f)
+    dirs = {}
+    for rf_split, merge_split in (("train", "train"), ("valid", "train"), ("test", "test")):
+        img_dir, lbl_dir = _split_dirs(cfg, ds_root, rf_split)
+        if img_dir and lbl_dir:
+            dirs[merge_split] = (img_dir, lbl_dir)
+            n = len(glob.glob(os.path.join(lbl_dir, "*.txt")))
+            print(f"  {project_name} split '{rf_split}' -> {merge_split}: {img_dir} ({n} labels)")
+        else:
+            print(f"  {project_name} split '{rf_split}': NOT FOUND (key={cfg.get(rf_split)!r})")
+    # Remap all classes to class 0 (red_shrimp).
+    for img_dir, lbl_dir in dirs.values():
+        n = 0
+        for f in glob.glob(os.path.join(lbl_dir, "*.txt")):
+            remap_label(f, 0)
+            n += 1
+        print(f"  remapped {n} label files in {lbl_dir}")
+    return dirs
 
-# Remap all classes to a single class 0 'red_shrimp' (same as v1)
-for img_dir, lbl_dir in V11_DIRS.values():
-    n = 0
-    for f in glob.glob(os.path.join(lbl_dir, "*.txt")):
-        remap_label(f)
-        n += 1
-    print(f"remapped {n} label files in {lbl_dir}")
-
-cfg["names"] = ["red_shrimp"]
-cfg["nc"] = 1
-cfg["path"] = os.path.abspath(ds_root)
-with open(yaml_path, "w") as f:
-    yaml.safe_dump(cfg, f)
+# Download + remap both out-of-domain shrimp datasets.
+RF_DIRS = {}
+for proj, ver in RF_DATASETS:
+    RF_DIRS[proj] = download_rf(proj, ver)
 
 # --- 3) Locate in-domain data + v1 weights (Kaggle Inputs, with fallbacks) ---
 # v3-run note (2026-09-25): the attached datasets may surface as raw zips
@@ -199,14 +212,14 @@ if IN_DOMAIN is None:
                 z.extractall(IN_DOMAIN)
             print("EXTRACTED:", zp, "->", IN_DOMAIN)
 if IN_DOMAIN is None:
-    if _download_dataset("lufre1/shrimp-in-domain-shrimp-red-416",
+    if _download_dataset("lufre1/shrimp-in-domain-shrimp-snail-416",
                          "/kaggle/working/in_domain") \
        and os.path.isdir("/kaggle/working/in_domain/train/images"):
         IN_DOMAIN = "/kaggle/working/in_domain"
 if IN_DOMAIN is None:
     raise SystemExit(
         "In-domain dataset not found (attached inputs listed above). Fix: "
-        "Add Input -> Datasets -> lufre1/shrimp-in-domain-shrimp-red-416 "
+        "Add Input -> Datasets -> lufre1/shrimp-in-domain-shrimp-snail-416 "
         "in the notebook UI.")
 print("IN_DOMAIN:", IN_DOMAIN)
 
@@ -216,13 +229,13 @@ for cand in glob.glob("/kaggle/input/**/best.pt", recursive=True):
     break
 if V1_WEIGHTS is None:
     wdir = "/kaggle/working/weights_v1"
-    if _download_dataset("lufre1/shrimp-weights-v1", wdir) \
+    if _download_dataset("lufre1/shrimp-weights-416", wdir) \
        and os.path.isfile(os.path.join(wdir, "best.pt")):
         V1_WEIGHTS = os.path.join(wdir, "best.pt")
 if V1_WEIGHTS is None:
     raise SystemExit(
         "v1 weights not found (attached inputs listed above). Fix: Add Input "
-        "-> Datasets -> lufre1/shrimp-weights-v1 in the notebook UI.")
+        "-> Datasets -> lufre1/shrimp-weights-416 in the notebook UI.")
 print("V1_WEIGHTS:", V1_WEIGHTS)
 
 # --- 4) Build merged dataset (symlinked, so we don't copy gigabytes) ---
@@ -254,16 +267,18 @@ def link_split(split, img_dir, lbl_dir, prefix):
         # else: unlabeled image => background (no label file), intentional
     print(f"merged split '{split}' from {prefix}: {n_img} images, {n_lbl} labels")
 
-# Original v11 data (train+valid both count as train; its test stays unused,
-# it's out-of-domain and would only mask overfitting)
-if "train" in V11_DIRS:
-    img_dir, lbl_dir = V11_DIRS["train"]
-    link_split("train", img_dir, lbl_dir, "v11")
-if "train" in V11_DIRS and "valid" in V11_DIRS:
-    img_dir, lbl_dir = V11_DIRS["valid"]
-    link_split("train", img_dir, lbl_dir, "v11val")
+# Out-of-domain shrimp data (train+valid both count as train; test stays
+# unused, it's out-of-domain and would only mask overfitting). Both datasets
+# are already remapped to class 0 (red_shrimp).
+for proj, dirs in RF_DIRS.items():
+    if "train" in dirs:
+        img_dir, lbl_dir = dirs["train"]
+        link_split("train", img_dir, lbl_dir, proj[:3])
+    if "train" in dirs and "valid" in dirs:
+        img_dir, lbl_dir = dirs["valid"]
+        link_split("train", img_dir, lbl_dir, proj[:3] + "val")
 # In-domain data (val = in-domain val, so the reported metrics are the ones
-# that matter for the live camera)
+# that matter for the live camera). Class 0 = red_shrimp, class 1 = snail.
 link_split("train", os.path.join(IN_DOMAIN, "train", "images"),
            os.path.join(IN_DOMAIN, "train", "labels"), "in")
 link_split("val", os.path.join(IN_DOMAIN, "val", "images"),
@@ -271,8 +286,8 @@ link_split("val", os.path.join(IN_DOMAIN, "val", "images"),
 
 with open(os.path.join(merged, "data.yaml"), "w") as f:
     yaml.safe_dump({
-        "names": ["red_shrimp"],
-        "nc": 1,
+        "names": ["red_shrimp", "snail"],
+        "nc": 2,
         "path": os.path.abspath(merged),
         "train": "images/train",
         "val": "images/val",

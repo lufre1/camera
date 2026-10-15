@@ -44,21 +44,29 @@ MATCH_IOU = 0.5   # a detection is an FP if its best GT IoU is below this
 
 
 def _parse_gt_rows(rows, tw, th):
-    """YOLO tile rows ('0 cx cy w h', normalized) -> list of (x1,y1,x2,y2) px."""
+    """YOLO tile rows ('<cls> cx cy w h', normalized) -> list of (cls, (x1,y1,x2,y2) px)."""
     boxes = []
     for line in rows:
         p = line.split()
         if len(p) < 5:
             continue
-        _, cx, cy, w, h = (float(v) for v in p[:5])
-        boxes.append(((cx - w / 2) * tw, (cy - h / 2) * th,
-                      (cx + w / 2) * tw, (cy + h / 2) * th))
+        cls, cx, cy, w, h = (float(v) for v in p[:5])
+        boxes.append((int(cls),
+                      ((cx - w / 2) * tw, (cy - h / 2) * th,
+                       (cx + w / 2) * tw, (cy + h / 2) * th)))
     return boxes
 
 
-def _best_iou(det_box, gt_boxes):
+def _best_iou(det_box, gt_boxes, det_cls):
+    """Best IoU of det_box against GT boxes of the SAME class only.
+
+    A shrimp (class 0) box over a snail (class 1) box is a false positive, not a
+    true positive — so matching is class-restricted. For a single-class model
+    (all class 0) this is identical to matching all boxes."""
     best = 0.0
-    for gb in gt_boxes:
+    for (gcls, gb) in gt_boxes:
+        if gcls != det_cls:
+            continue
         iou = shrimp_tiled._iou(det_box, gb)
         if iou > best:
             best = iou
@@ -138,10 +146,17 @@ def main(argv=None) -> int:
             for b in r.boxes:
                 bx1, by1, bx2, by2 = (float(v) for v in b.xyxy[0].tolist())
                 c = float(b.conf[0])
+                det_cls = int(b.cls[0])
                 if c < shrimp_tiled.CONF_MIN:
                     continue
+                if det_cls != 0:
+                    # Only shrimp (class 0) false positives are mined as empty
+                    # negatives. A snail (class 1) detection is a real object,
+                    # not a background FP — mining it as an empty crop would
+                    # contradict its class-1 label elsewhere.
+                    continue
                 det_box = (bx1, by1, bx2, by2)
-                if _best_iou(det_box, gt_boxes) >= args.match_iou:
+                if _best_iou(det_box, gt_boxes, det_cls) >= args.match_iou:
                     continue  # true positive (real shrimp) — not a hard negative
                 # False positive: group by location (IoU against existing locs).
                 n_fp_tiles += 1

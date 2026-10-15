@@ -23,12 +23,13 @@ MATCH_IOU = 0.5
 
 
 def load_gt(label_path, W, H, roi=None):
-    """YOLO label file (class cx cy w h, normalized) -> list of pixel boxes.
+    """YOLO label file (class cx cy w h, normalized) -> list of (cls, box).
 
-    If roi=(l, t, r, b) fractions of the frame is given, boxes whose CENTER
-    falls outside the ROI are excluded. The live tiler (shrimp_tiled) only
-    ever sees the ROI, so a box centered above it is structurally undetectable
-    and counting it as a false negative would unfairly deflate recall.
+    box is (x1, y1, x2, y2) in full-frame pixels. If roi=(l, t, r, b) fractions
+    of the frame is given, boxes whose CENTER falls outside the ROI are excluded.
+    The live tiler (shrimp_tiled) only ever sees the ROI, so a box centered above
+    it is structurally undetectable and counting it as a false negative would
+    unfairly deflate recall.
     """
     boxes = []
     if not os.path.exists(label_path):
@@ -42,13 +43,14 @@ def load_gt(label_path, W, H, roi=None):
             parts = line.split()
             if len(parts) < 5:
                 continue
-            _, cx, cy, w, h = (float(v) for v in parts[:5])
+            cls, cx, cy, w, h = (float(v) for v in parts[:5])
             if roi is not None:
                 px, py = cx * W, cy * H
                 if not (rx0 <= px < rx1 and ry0 <= py < ry1):
                     continue
-            boxes.append(((cx - w / 2) * W, (cy - h / 2) * H,
-                          (cx + w / 2) * W, (cy + h / 2) * H))
+            boxes.append((int(cls),
+                          ((cx - w / 2) * W, (cy - h / 2) * H,
+                           (cx + w / 2) * W, (cy + h / 2) * H)))
     return boxes
 
 
@@ -133,7 +135,8 @@ def main() -> int:
         print(f"no images found in {args.images}")
         return 1
 
-    tot_tp = tot_fp = tot_fn = tot_excl = 0
+    per_class = {0: [0, 0, 0], 1: [0, 0, 0]}  # cls -> [tp, fp, fn]
+    tot_excl = 0
     fn_buckets = {}   # (tile_col, size_bucket) -> count of false negatives
     for p in files:
         img = cv2.imread(p)
@@ -146,27 +149,42 @@ def main() -> int:
         all_gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H)
         gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H, roi=roi)
         tot_excl += len(all_gts) - len(gts)
-        tp, fp, fn, matched_gt = match(dets, gts)
-        tot_tp += tp
-        tot_fp += fp
-        tot_fn += fn
-        print(f"{stem}: {len(dets)} det, {len(gts)} gt, TP={tp} FP={fp} FN={fn}")
-        if args.bucket:
-            for gi, (bx1, by1, bx2, by2) in enumerate(gts):
-                if gi in matched_gt:
-                    continue
-                cx = (bx1 + bx2) / 2.0
-                ms = min(bx2 - bx1, by2 - by1)
-                key = (tile_col_of(cx, W), size_bucket(ms))
-                fn_buckets[key] = fn_buckets.get(key, 0) + 1
+        line = f"{stem}: {len(dets)} det, {len(gts)} gt"
+        for cls in (0, 1):
+            dets_cls = [d for d in dets if d[1] == cls]
+            gts_cls = [box for (gcls, box) in gts if gcls == cls]
+            tp, fp, fn, matched_gt = match(dets_cls, gts_cls)
+            per_class[cls][0] += tp
+            per_class[cls][1] += fp
+            per_class[cls][2] += fn
+            line += (f"  [{shrimp_tiled.CLASS_NAMES.get(cls, cls)} "
+                     f"TP={tp} FP={fp} FN={fn}]")
+            if args.bucket:
+                for gi, (bx1, by1, bx2, by2) in enumerate(gts_cls):
+                    if gi in matched_gt:
+                        continue
+                    cx = (bx1 + bx2) / 2.0
+                    ms = min(bx2 - bx1, by2 - by1)
+                    key = (tile_col_of(cx, W), size_bucket(ms))
+                    fn_buckets[key] = fn_buckets.get(key, 0) + 1
+        print(line)
 
+    # Headline metric = class 0 (shrimp), the primary detection target.
+    tot_tp, tot_fp, tot_fn = per_class[0]
     prec = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) else float("nan")
     rec = tot_tp / (tot_tp + tot_fn) if (tot_tp + tot_fn) else float("nan")
     f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else float("nan")
-    print("\n=== SUMMARY ===")
+    print("\n=== SUMMARY (shrimp, class 0) ===")
     print(f"images: {len(files)}   TP={tot_tp} FP={tot_fp} FN={tot_fn}"
           f"  (GT excluded outside ROI: {tot_excl})")
     print(f"precision={prec:.3f}  recall={rec:.3f}  F1={f1:.3f}")
+    for cls in (0, 1):
+        tp, fp, fn = per_class[cls]
+        p_ = tp / (tp + fp) if (tp + fp) else float("nan")
+        r_ = tp / (tp + fn) if (tp + fn) else float("nan")
+        f1_ = 2 * p_ * r_ / (p_ + r_) if (p_ + r_) else float("nan")
+        print(f"  class {cls} ({shrimp_tiled.CLASS_NAMES.get(cls, cls)}): "
+              f"TP={tp} FP={fp} FN={fn}  P={p_:.3f} R={r_:.3f} F1={f1_:.3f}")
     if args.bucket:
         print("\n=== FN by (tile col, size) ===")
         for col in range(shrimp_tiled.TILE_COLS):

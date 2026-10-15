@@ -195,31 +195,38 @@ class StreamingOutput(io.BufferedIOBase):
             self.frame = buf
             self.condition.notify_all()
 
-picam2 = Picamera2()
 output = StreamingOutput()
 
-# Detect max resolution
-modes = picam2.sensor_modes
-if not modes:
-    raise RuntimeError("No sensor modes found! Check camera connection.")
-
-max_mode = max(modes, key=lambda mode: mode["size"])
-print(f"Using Max Resolution: {max_mode['size']}")
-
-# Configure camera
+# Stream resolution
 STREAM_W, STREAM_H = 2560, 1440
-video_config = picam2.create_video_configuration(main={'size': (STREAM_W, STREAM_H)})
-picam2.configure(video_config)
-# Set Default Hardware Controls
-picam2.set_controls({
-    "NoiseReductionMode": 1,  # Fast
-    "FrameRate": 15,          # (2026-09-29: 30 -> 15 fps) the shrimp is slow-moving;
-                              # halving the frame rate roughly halves the camera
-                              # encode CPU, freeing a core for the detection worker
-                              # so the box updates snappier. 15 fps is still smooth
-                              # enough for a tank.
-    "AfMode": 2               # Continuous Autofocus
-})
+
+def _build_camera():
+    """Create a fresh Picamera2 instance, detect the max sensor mode, and
+    configure it for the 2560x1440 MJPEG stream. Used at startup and to fully
+    reset a wedged sensor/ISP pipeline (a stuck pipeline is not recoverable by
+    restarting the encoder on the same object — the whole instance must be
+    rebuilt)."""
+    cam = Picamera2()
+    modes = cam.sensor_modes
+    if not modes:
+        raise RuntimeError("No sensor modes found! Check camera connection.")
+    max_mode = max(modes, key=lambda mode: mode["size"])
+    print(f"Using Max Resolution: {max_mode['size']}", flush=True)
+    video_config = cam.create_video_configuration(main={'size': (STREAM_W, STREAM_H)})
+    cam.configure(video_config)
+    # Set Default Hardware Controls
+    cam.set_controls({
+        "NoiseReductionMode": 1,  # Fast
+        "FrameRate": 15,          # (2026-09-29: 30 -> 15 fps) the shrimp is slow-moving;
+                                  # halving the frame rate roughly halves the camera
+                                  # encode CPU, freeing a core for the detection worker
+                                  # so the box updates snappier. 15 fps is still smooth
+                                  # enough for a tank.
+        "AfMode": 2               # Continuous Autofocus
+    })
+    return cam
+
+picam2 = _build_camera()
 encoder = MJPEGEncoder()
 encoder.output = FileOutput(output)
 
@@ -262,7 +269,8 @@ def start_camera():
             except Exception:
                 pass
             time.sleep(1.0)
-    # Persistent failure: re-init the whole pipeline (encoder + config) once.
+    # Persistent failure: first re-init the pipeline (encoder + config) on the
+    # existing object.
     print("Camera start failed repeatedly; re-initializing pipeline...", flush=True)
     try:
         picam2.stop_encoder()
@@ -277,8 +285,31 @@ def start_camera():
         picam2.start_encoder(encoder)
         picam2.start()
         print("Camera stream started after re-init.", flush=True)
+        return
     except Exception as e:
         print(f"Camera re-init failed: {e}", flush=True)
+
+    # Hard reset: the sensor/ISP pipeline is wedged and restarting the encoder
+    # on the same object can't recover it. Rebuild the whole Picamera2 instance
+    # from scratch (re-opens the sensor, re-runs the libcamera pipeline).
+    print("Re-init failed; rebuilding Picamera2 instance...", flush=True)
+    try:
+        picam2.stop_encoder()
+    except Exception:
+        pass
+    try:
+        picam2.stop()
+    except Exception:
+        pass
+    time.sleep(1.0)
+    try:
+        picam2 = _build_camera()
+        encoder.output = FileOutput(output)
+        picam2.start_encoder(encoder)
+        picam2.start()
+        print("Camera stream started after full rebuild.", flush=True)
+    except Exception as e:
+        print(f"Camera full rebuild failed: {e}", flush=True)
         raise
 
 def stop_camera():
@@ -465,6 +496,7 @@ HTML_PAGE = """
                     <option value="yolo11m.pt">Medium (Very Slow)</option>
                     <option value="shrimp_red_n.pt">Shrimp (Red/Dwarf, Fine-tuned)</option>
                     <option value="shrimp_red_416.pt" selected>Shrimp 416px (Fine-tuned, random crops)</option>
+                    <option value="shrimp_snail_416.pt">Shrimp+Snail 416px (2-class, snail contrast)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
@@ -800,6 +832,7 @@ LABEL_PAGE = """
         <button class="warn" id="btnSkip">⏭ Skip — no shrimp (S)</button>
         <button class="warn" id="btnUndo">↩ Undo (U)</button>
         <button class="danger" id="btnClear">Clear (C)</button>
+        <button id="btnClass" style="background:#ff3b30;color:#fff;">🦐 Shrimp (0)</button>
         <button id="btnCapture">📷 Capture new frame</button>
         <button id="btnCapture5">📷 Capture 5 (burst)</button>
         <span style="margin-left:12px">Box size:</span>
@@ -817,8 +850,8 @@ LABEL_PAGE = """
     <p id="hint">
         Click the shrimp to drop a box of the chosen size (point mode) · click-drag to draw an exact
         rectangle · click a box's × to delete just that one · <kbd>U</kbd> undo · <kbd>C</kbd> clear ·
-        <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save · <kbd>←</kbd>/<kbd>→</kbd> prev/next ·
-        "Review labeled" to correct already-labeled frames
+        <kbd>T</kbd> toggle class (shrimp/snail) · <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save ·
+        <kbd>←</kbd>/<kbd>→</kbd> prev/next · "Review labeled" to correct already-labeled frames
     </p>
     <div id="done" style="display:none">
         <h3>Queue empty 🎉</h3>
@@ -832,7 +865,8 @@ let queue = [];      // current list: unlabeled (label mode) or labeled (review 
 let idx = 0;         // current position within queue
 let mode = 'label';  // 'label' (unlabeled queue) or 'review' (labeled frames)
 let current = null;  // frame name being labeled
-let boxes = [];      // [{x1,y1,x2,y2}] in FULL-frame pixels
+let boxes = [];      // [{x1,y1,x2,y2,cls}] in FULL-frame pixels
+let curCls = 0;      // active class for new boxes: 0=shrimp, 1=snail
 let sizeW = 200, sizeH = 110;   // point-mode box size (full-frame px)
 let clip = '{{ initial_clip }}';       // active clip name ('' = default in-domain set)
 const DRAG_THRESH = 8;          // display px before a press becomes a drag
@@ -855,10 +889,11 @@ function draw() {
     const sx = 1 / scaleX(), sy = 1 / scaleY();
     boxes.forEach((b, i) => {
         const x = b.x1 * sx, y = b.y1 * sy, w = (b.x2 - b.x1) * sx, h = (b.y2 - b.y1) * sy;
-        ctx.strokeStyle = '#ff3b30';
+        const col = (b.cls === 1) ? '#4da6ff' : '#ff3b30';
+        ctx.strokeStyle = col;
         ctx.lineWidth = 3;
         ctx.strokeRect(x, y, w, h);
-        ctx.fillStyle = '#ff3b30';
+        ctx.fillStyle = col;
         ctx.font = 'bold 16px Arial';
         ctx.fillText(String(i + 1), x + 4, Math.max(16, y - 6));
         ctx.fillStyle = '#fff';
@@ -920,7 +955,8 @@ cv.addEventListener('pointerup', (e) => {
 function addBox(x1, y1, x2, y2) {
     const W = img.naturalWidth, H = img.naturalHeight;
     boxes.push({ x1: Math.max(0, Math.min(x1, W)), y1: Math.max(0, Math.min(y1, H)),
-                 x2: Math.max(0, Math.min(x2, W)), y2: Math.max(0, Math.min(y2, H)) });
+                 x2: Math.max(0, Math.min(x2, W)), y2: Math.max(0, Math.min(y2, H)),
+                 cls: curCls });
     draw();
 }
 
@@ -1039,6 +1075,12 @@ document.getElementById('btnSave').onclick = save;
 document.getElementById('btnSkip').onclick = skip;
 document.getElementById('btnUndo').onclick = () => { boxes.pop(); draw(); };
 document.getElementById('btnClear').onclick = () => { boxes = []; draw(); };
+document.getElementById('btnClass').onclick = () => {
+    curCls = (curCls === 1) ? 0 : 1;
+    const b = document.getElementById('btnClass');
+    b.style.background = (curCls === 1) ? '#4da6ff' : '#ff3b30';
+    b.innerText = (curCls === 1) ? '🐌 Snail (1)' : '🦐 Shrimp (0)';
+};
 document.getElementById('btnCapture').onclick = () => capture(1);
 document.getElementById('btnCapture5').onclick = () => capture(5);
 document.getElementById('btnPrev').onclick = prev;
@@ -1068,6 +1110,7 @@ document.querySelectorAll('.preset').forEach(b => {
 document.addEventListener('keydown', (e) => {
     if (e.key === 'u' || e.key === 'U') { boxes.pop(); draw(); }
     else if (e.key === 'c' || e.key === 'C') { boxes = []; draw(); }
+    else if (e.key === 't' || e.key === 'T') { document.getElementById('btnClass').click(); }
     else if (e.key === 's' || e.key === 'S') { skip(); }
     else if (e.key === 'ArrowLeft') { prev(); }
     else if (e.key === 'ArrowRight') { next(); }
@@ -1266,9 +1309,10 @@ def label_boxes():
                 parts = line.split()
                 if len(parts) < 5:
                     continue
-                _, cx, cy, w, h = (float(v) for v in parts[:5])
+                cls, cx, cy, w, h = (float(v) for v in parts[:5])
                 boxes.append({"x1": (cx - w / 2) * W, "y1": (cy - h / 2) * H,
-                              "x2": (cx + w / 2) * W, "y2": (cy + h / 2) * H})
+                              "x2": (cx + w / 2) * W, "y2": (cy + h / 2) * H,
+                              "cls": int(cls)})
     return jsonify({"boxes": boxes})
 
 
@@ -1295,11 +1339,14 @@ def label_save():
             y1 = max(0.0, min(float(b["y1"]), float(H)))
             x2 = max(0.0, min(float(b["x2"]), float(W)))
             y2 = max(0.0, min(float(b["y2"]), float(H)))
+            cls = int(b.get("cls", 0))
         except (TypeError, ValueError, KeyError):
             continue
+        if cls not in (0, 1):
+            cls = 0
         if x2 - x1 < 2 or y2 - y1 < 2:
             continue  # degenerate after clamping
-        lines.append(f"0 {(x1 + x2) / 2 / W:.6f} {(y1 + y2) / 2 / H:.6f} "
+        lines.append(f"{cls} {(x1 + x2) / 2 / W:.6f} {(y1 + y2) / 2 / H:.6f} "
                      f"{(x2 - x1) / W:.6f} {(y2 - y1) / H:.6f}")
     if not lines:
         return jsonify({"status": "error",
@@ -1659,7 +1706,8 @@ def switch_model():
     new_model_name = data.get('model')
 
     if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
-                          "shrimp_red_n.pt", "shrimp_red_416.pt"]:
+                          "shrimp_red_n.pt", "shrimp_red_416.pt",
+                          "shrimp_snail_416.pt"]:
         try:
             with model_lock:
                 print(f"Switching model to {new_model_name}...")

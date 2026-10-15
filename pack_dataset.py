@@ -187,11 +187,12 @@ def _sample_crops(img, label_path, rng):
     Crops to the ROI (shrimp_tiled.ROI_TL/ROI_BR) and samples CROPS_PER_FRAME
     random crops of the live tiler's tile size (so train/infer scale matches).
     Each crop is, with probability POSITIVE_P, anchored on a randomly-chosen
-    shrimp box (jittered so the box stays fully inside the crop) -> a positive
-    crop; otherwise it is a random position overlapping no box -> an empty
-    (negative) crop. Returns a list of (crop_image, [label_rows]) where each
-    label row is YOLO format ('0 cx cy w h', normalized to the crop) for boxes
-    whose center falls inside the crop (clipped to crop bounds).
+    box (shrimp OR snail — jittered so the box stays fully inside the crop) ->
+    a positive crop; otherwise it is a random position overlapping no box -> an
+    empty (negative) crop. Returns a list of (crop_image, [label_rows]) where
+    each label row is YOLO format ('<cls> cx cy w h', normalized to the crop)
+    for boxes whose center falls inside the crop (clipped to crop bounds). The
+    class id is preserved from the source label (0=shrimp, 1=snail).
     """
     H, W = img.shape[:2]
     x0, y0 = int(W * shrimp_tiled.ROI_TL[0]), int(H * shrimp_tiled.ROI_TL[1])
@@ -201,20 +202,21 @@ def _sample_crops(img, label_path, rng):
     cw, ch = _crop_size()
     cw, ch = min(cw, rw), min(ch, rh)
 
-    # Parse full-frame normalized labels -> ROI-pixel boxes (class 0).
+    # Parse full-frame normalized labels -> ROI-pixel boxes (cls, x1, y1, x2, y2).
     boxes = []
     if os.path.exists(label_path):
         for line in open(label_path):
             p = line.split()
             if len(p) >= 5:
-                _, cx, cy, w, h = (float(v) for v in p[:5])
-                boxes.append(((cx - w / 2) * W - x0, (cy - h / 2) * H - y0,
+                cls, cx, cy, w, h = (float(v) for v in p[:5])
+                boxes.append((int(cls),
+                              (cx - w / 2) * W - x0, (cy - h / 2) * H - y0,
                               (cx + w / 2) * W - x0, (cy + h / 2) * H - y0))
 
     def _rows_for(cx0, cy0):
         """Re-project boxes whose center falls inside the crop at (cx0, cy0)."""
         rows = []
-        for (bx1, by1, bx2, by2) in boxes:
+        for (cls, bx1, by1, bx2, by2) in boxes:
             bcx = (bx1 + bx2) / 2.0
             bcy = (by1 + by2) / 2.0
             if not (cx0 <= bcx < cx0 + cw and cy0 <= bcy < cy0 + ch):
@@ -225,12 +227,12 @@ def _sample_crops(img, label_path, rng):
             b = min(cy0 + ch, by2) - cy0
             if r - l < 2 or b - t < 2:
                 continue
-            rows.append(f"0 {(l + r) / 2 / cw:.6f} {(t + b) / 2 / ch:.6f} "
+            rows.append(f"{cls} {(l + r) / 2 / cw:.6f} {(t + b) / 2 / ch:.6f} "
                         f"{(r - l) / cw:.6f} {(b - t) / ch:.6f}")
         return rows
 
     def _overlaps(cx0, cy0):
-        for (bx1, by1, bx2, by2) in boxes:
+        for (_cls, bx1, by1, bx2, by2) in boxes:
             if not (bx2 <= cx0 or bx1 >= cx0 + cw
                     or by2 <= cy0 or by1 >= cy0 + ch):
                 return True
@@ -239,8 +241,9 @@ def _sample_crops(img, label_path, rng):
     out = []
     for _ in range(CROPS_PER_FRAME):
         if boxes and rng.random() < POSITIVE_P:
-            # Positive: anchor on a random shrimp box, jitter so it stays inside.
-            bx1, by1, bx2, by2 = boxes[rng.randrange(len(boxes))]
+            # Positive: anchor on a random box (shrimp or snail), jitter so it
+            # stays inside. Snail-anchored crops give the model snail positives.
+            _cls, bx1, by1, bx2, by2 = boxes[rng.randrange(len(boxes))]
             bcx, bcy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
             jx = cw * CROP_JITTER
             jy = ch * CROP_JITTER
@@ -485,12 +488,12 @@ def main():
     dataset_id = f"shrimp-in-domain-{model_stem.replace('_', '-')}"
     title = f"Shrimp In-Domain ({model_stem}, tiled)"
     desc = (f"In-domain frames from the tank camera, cropped to the detection "
-            f"ROI and sampled as random crops (90% anchored on a shrimp, 10% "
-            f"empty background) at the live tiler's tile scale "
+            f"ROI and sampled as random crops (90% anchored on a shrimp or "
+            f"snail, 10% empty background) at the live tiler's tile scale "
             f"({shrimp_tiled.TILE_COLS}x{shrimp_tiled.TILE_ROWS}, "
             f"{int(shrimp_tiled.TILE_OVERLAP * 100)}% overlap) at the inference "
-            f"resolution ({shrimp_tiled.IMGSZ}). YOLO class 0 = red_shrimp; "
-            f"empty label file = negative crop (no shrimp).")
+            f"resolution ({shrimp_tiled.IMGSZ}). YOLO class 0 = red_shrimp, "
+            f"class 1 = snail; empty label file = negative crop (no object).")
 
     items = collect()
     n_pos = sum(1 for *_, p in items.values() if p)

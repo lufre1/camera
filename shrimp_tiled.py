@@ -61,7 +61,7 @@ MAX_BOX_FRAC = 0.10      # drop boxes whose area exceeds this fraction of the RO
                          # (was 0.35: dwarf shrimp are small; the huge corner/edge
                          # boxes the pretrained model hallucinates on wide shots
                          # are false positives)
-CLASS_NAMES = {0: "red_shrimp"}
+CLASS_NAMES = {0: "red_shrimp", 1: "snail"}
 
 # ---------- Phase 1.1: static-FP gate (live path only, via update()) ----------
 # Measured 2026-09-24 on 20 live frames: static tank regions show a median
@@ -156,6 +156,16 @@ MODEL_CONFIGS = {
     # CONF_BY_SIZE tuned 2026-09-30 via sweep_conf.py on the eval split:
     # tiny<40 -> 0.25, else -> 0.15 (F1 0.704 -> 0.716).
     "shrimp_red_416.pt": dict(
+        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
+        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=416,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        MOTION_GATE_TINY_MAX=40,
+    ),
+    # Two-class model (red_shrimp + snail contrast class), trained 2026-10-15
+    # on the same 8x2 @416 random-crop layout as shrimp_red_416.pt. Same
+    # tiling profile; the snail class (1) is a training-time contrast only —
+    # the live path filters to class 0 (see update()).
+    "shrimp_snail_416.pt": dict(
         ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
         TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=416,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
@@ -365,7 +375,15 @@ def update(state, model, img, track_state=None, on_tile=None):
         return float(np.median(np.abs(small[sy0:sy1, sx0:sx1]
                                       - bg[sy0:sy1, sx0:sx1])))
 
-    dets = detect_tiled(model, img, on_tile=on_tile)
+    # The live path publishes shrimp (class 0) only. The snail class (1) is a
+    # training-time contrast class; filtering it out here keeps snail boxes out
+    # of the tracker, the static-FP registry, and the UI overlay. detect_tiled()
+    # itself stays all-class so eval/mining can still see snail detections.
+    def _on_tile(partial):
+        if on_tile is not None:
+            on_tile([d for d in partial if d[1] == 0])
+    dets = detect_tiled(model, img, on_tile=_on_tile)
+    dets = [d for d in dets if d[1] == 0]
 
     # --- prune registry: expired, or the region is moving again ---
     now = time.time()

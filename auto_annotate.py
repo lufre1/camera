@@ -31,12 +31,13 @@ ROOT = "shrimp_dataset"
 MODEL = "shrimp_red_416.pt"
 
 
-def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int) -> str:
+def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int,
+                 cls: int = 0) -> str:
     cx = (x1 + x2) / 2.0 / W
     cy = (y1 + y2) / 2.0 / H
     w = (x2 - x1) / W
     h = (y2 - y1) / H
-    return f"0 {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}"
+    return f"{cls} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}"
 
 
 def main() -> int:
@@ -78,7 +79,7 @@ def main() -> int:
         written += 1
         with open(label_path, "w") as f:
             for _c, _cls, x1, y1, x2, y2 in dets:
-                f.write(xyxy_to_yolo(x1, y1, x2, y2, W, H) + "\n")
+                f.write(xyxy_to_yolo(x1, y1, x2, y2, W, H, cls=int(_cls)) + "\n")
         cv2.imwrite(f"{ROOT}/annotated/{name}.jpg",
                     shrimp_tiled.annotate(img, dets))
         print(f"{name}: {len(dets)} box(es)")
