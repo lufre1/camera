@@ -1,0 +1,6 @@
+{
+  "model": "/home/pi/Desktop/camera/shrimp_red_n.pt",
+  "tp_by_class": {},
+  "fp_by_class": {},
+  "fp_locations": []
+}

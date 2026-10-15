@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Hard Negative Labeler - Shrimp YOLO</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { font-family: system-ui, sans-serif; margin: 0; padding: 1rem; background: #1a1a2e; color: #eee; }
+        .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; }
+        .header h1 { font-size: 1.4rem; margin: 0; }
+        .stats { background: #16213e; padding: 0.75rem 1.25rem; border-radius: 8px; display: flex; gap: 1.5rem; font-family: monospace; }
+        .stat-badge { background: #0f3460; padding: 0.3rem 0.8rem; border-radius: 4px; font-size: 0.9rem; }
+        .status-ok { color: #4ade80; } .status-warn { color: #fbbf24; } .status-err { color: #ef4444; }
+
+        /* Table */
+        table { width: 100%; border-collapse: collapse; background: #16213e; border-radius: 8px; overflow: hidden; }
+        th, td { padding: 0.75rem 1rem; text-align: left; border-bottom: 1px solid #0f3460; font-size: 0.9rem; }
+        th { background: #0f3460; color: #a5b4fc; position: sticky; top: 0; z-index: 1; }
+        tr:hover td { background: #1e2a4a; }
+
+        /* Actions */
+        .actions { display: flex; gap: 0.3rem; }
+        button { padding: 0.4rem 0.8rem; border-radius: 6px; font-size: 0.85rem; font-weight: 500; cursor: pointer; border: none; transition: all 0.15s; }
+        .btn-accept { background: #22c55e; color: white; }
+        .btn-accept:hover:not(:disabled) { background: #16a34a; transform: translateY(-1px); box-shadow: 0 2px 8px rgba(34,197,94,0.3); }
+        .btn-reject { background: #ef4444; color: white; }
+        .btn-reject:hover:not(:disabled) { background: #dc2626; transform: translateY(-1px); box-shadow: 0 2px 8px rgba(239,68,68,0.3); }
+        button:disabled { opacity: 0.5; cursor: not-allowed; transform: none !important; box-shadow: none !important; }
+
+        /* Preview */
+        .preview-container { position: relative; width: 120px; height: 80px; overflow: hidden; border-radius: 6px; background: #0f3460; display: flex; align-items: center; justify-content: center; }
+        .preview-img { max-width: 100%; max-height: 100%; object-fit: contain; pointer-events: none; }
+        .crop-label { position: absolute; top: 4px; left: 4px; font-size: 0.65rem; background: rgba(0,0,0,0.7); padding: 2px 5px; border-radius: 3px; color: #fff; }
+        .bbox-overlay { position: absolute; pointer-events: none; }
+        .bbox-overlay rect { fill-opacity: 0; stroke: red; stroke-width: 1; }
+
+        /* Progress */
+        .progress-bar { height: 6px; background: #0f3460; border-radius: 3px; overflow: hidden; margin-top: auto; }
+        .progress-fill { height: 100%; width: 0%; transition: width 0.3s ease; background: linear-gradient(90deg, #22c55e, #86efac); border-radius: 3px; }
+
+        /* Footer */
+        .footer { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #0f3460; display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; }
+        .btn-reset { background: #475569; color: #e2e8f0; padding: 0.5rem 1rem; border-radius: 6px; }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <h1>🐚 Hard Negative Labeler</h1>
+    <div style="display:flex;gap:1rem;">
+        <span class="stats"><span class="stat-badge" id="stat-total">Total:</span></span>
+        <span class="stats"><span class="stat-badge status-ok" id="stat-accepted">Accepted: 0</span></span>
+        <span class="stats"><span class="stat-badge status-warn" id="stat-rejected">Rejected: 0</span></span>
+    </div>
+</div>
+
+<div style="margin-bottom:1rem;">
+    <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.9rem;">
+        <input type="checkbox" id="show-bboxes" checked style="width:auto;"> Show bounding boxes on preview
+    </label>
+</div>
+
+<table id="negatives-table">
+    <thead>
+        <tr>
+            <th width="25%">Preview</th>
+            <th>Image ID</th>
+            <th>Date / Time</th>
+            <th>FPS (from metadata)</th>
+            <th>Suggested Label</th>
+            <th class="actions"></th>
+        </tr>
+    </thead>
+    <tbody id="table-body">
+    </tbody>
+</table>
+
+<div class="footer">
+    <span style="color:#94a3b8;font-size:0.75rem;">Tip: Click "Accept" to keep shrimp as a positive example, or "Reject" if this is just background noise (snail, shell fragment, etc.).</span>
+    <button class="btn-reset" onclick="loadNegatives()">↺ Reload from server</button>
+</div>
+
+<div class="progress-bar"><div class="progress-fill" id="progress"></div></div>
+
+<script>
+const API_BASE = "/api/label-negatives";
+
+async function loadNegatives() {
+    try {
+        const res = await fetch(API_BASE);
+        if (!res.ok) throw new Error("Failed to fetch negatives");
+        const data = await res.json();
+        renderTable(data.samples || []);
+    } catch (e) {
+        document.getElementById("stat-total").innerHTML = `<span class="status-err">Error: ${e.message}</span>`;
+        console.error(e);
+    }
+}
+
+function renderTable(samples) {
+    const tbody = document.getElementById("table-body");
+    const total = samples.length;
+
+    // Update stats
+    document.getElementById("stat-total").innerHTML = `Total: <span class="status-ok">${total}</span>`;
+    document.getElementById("stat-accepted").innerHTML = `<span class="status-ok">Accepted: ${data.accepted || 0}</span>`;
+    document.getElementById("stat-rejected").innerHTML = `<span class="status-warn">Rejected: ${data.rejected || 0}</span>`;
+
+    // Build table rows
+    tbody.innerHTML = samples.map((sample, idx) => `
+        <tr data-id="${sample.id}">
+            <td>
+                <div class="preview-container" onclick="togglePreview(${idx})">
+                    ${sample.image_html || '<img class="preview-img" src="/static/negatives/thumb_' + sample.img_id + '.jpg">' }
+                    <span class="crop-label">${sample.width}×${sample.height}</span>
+                </div>
+            </td>
+            <td>${sample.img_id}</td>
+            <td style="font-size:0.8rem;color:#94a3b8;">${formatDate(sample.timestamp)}</td>
+            <td style="font-family:monospace;font-size:0.85rem;">${sample.fps || "N/A"}/s</td>
+            <td><span style="display:inline-block;width:12px;height:12px;background:${sample.suggested_label === 'shrimp'?'#22c55e':'#ef4444'};border-radius:90%;vertical-align:middle;"></span></td>
+            <td class="actions">
+                ${sample.suggested_label !== 'unknown' ? `
+                    <button class="btn-accept" onclick="labelSample(${idx}, 'positive')">✓ Accept</button>
+                    <button class="btn-reject" onclick="labelSample(${idx}, 'negative')">✗ Reject</button>
+                ` : `<span style="color:#94a3b8;font-size:0.75rem;">Model undecided</span>`}
+            </td>
+        </tr>
+    `).join("");
+
+    // Scroll to top of table after render
+    tbody.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function labelSample(idx, decision) {
+    const row = document.querySelector(`#negatives-table tbody tr[data-id="${document.querySelectorAll('tr')[idx].dataset.id}"]`);
+    if (!row) return;
+
+    // Disable buttons on this row temporarily
+    row.classList.add("loading");
+
+    fetch(API_BASE, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sample_id: document.querySelector(`#negatives-table tbody tr[data-id="${row.dataset.id}"]`).dataset.id, decision })
+    }).then(res => res.json()).then(data => {
+        if (!res.ok) throw new Error(data.error || "Server error");
+
+        const accepted = data.accepted_count ?? data.accepted;
+        const rejected = data.rejected_count ?? data.rejected;
+
+        document.getElementById("stat-accepted").innerHTML = `<span class="status-ok">Accepted: ${accepted}</span>`;
+        document.getElementById("stat-rejected").innerHTML = `<span class="status-warn">Rejected: ${rejected}</span>`;
+
+        // Fade out the row
+        row.style.opacity = "0";
+        setTimeout(() => { if (row.parentNode) row.parentNode.removeChild(row); }, 300);
+
+    }).catch(err => {
+        alert("Failed to save label: " + err.message);
+        row.classList.remove("loading");
+    });
+}
+
+function togglePreview(idx) {
+    const img = document.querySelector(`#negatives-table tbody tr:nth-child(${idx+1}) td:first-child .preview-img`);
+    const label = document.querySelector(`#negatives-table tbody tr:nth-child(${idx+1}) td:first-child .crop-label`);
+    if (img) {
+        img.style.display = img.style.display === "none" ? "block" : "none";
+        label.style.display = label.style.display === "none" ? "block" : "none";
+    }
+}
+
+function formatDate(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+}
+
+// Auto-refresh every 5 seconds if server has new data
+setInterval(loadNegatives, 5000);
+
+// Initial load
+loadNegatives();
+</script>
+
+</body>
+</html>

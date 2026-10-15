@@ -7,16 +7,19 @@ tiled detection the live stream uses (shrimp_tiled.py) and writes:
   shrimp_dataset/labels/<name>.txt    YOLO-format labels (class 0, normalized)
   shrimp_dataset/annotated/<name>.jpg visual review copy
 
-WARNING: the current model produces false positives on wide tank shots
-(large corner/edge boxes). Treat the generated labels as a STARTING POINT:
-review shrimp_dataset/annotated/ and fix/delete wrong boxes in
-shrimp_dataset/labels/ before training. Frames without a shrimp should get an
-EMPTY (or missing) label file — those negatives are what kill the FPs.
+WARNING: the model produces false positives on wide tank shots. Treat the
+generated labels as a STARTING POINT: review shrimp_dataset/annotated/ and
+fix/delete wrong boxes in shrimp_dataset/labels/ before training.
+
+Frames with no box above --min-conf are LEFT UNLABELED (no empty label file is
+written) — the user reviews those as negatives.
 
 Usage:
-    python auto_annotate.py            # label everything in raw/ (idempotent:
-                                       # overwrites labels for files present)
+    python auto_annotate.py --only-missing --min-conf 0.60
+        # --only-missing: skip frames that already have a label file
+        # --min-conf: drop model boxes below this confidence (default 0.5)
 """
+import argparse
 import cv2
 import glob
 import os
@@ -25,7 +28,7 @@ from ultralytics import YOLO
 import shrimp_tiled
 
 ROOT = "shrimp_dataset"
-MODEL = "shrimp_red_n.pt"
+MODEL = "shrimp_red_416.pt"
 
 
 def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int) -> str:
@@ -37,30 +40,50 @@ def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int) -> 
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only-missing", action="store_true",
+                    help="skip frames that already have a label file")
+    ap.add_argument("--min-conf", type=float, default=0.5,
+                    help="drop model boxes below this confidence (default 0.5)")
+    args = ap.parse_args()
+
     os.makedirs(f"{ROOT}/labels", exist_ok=True)
     os.makedirs(f"{ROOT}/annotated", exist_ok=True)
+    shrimp_tiled.set_config(MODEL)
     model = YOLO(MODEL)
     files = sorted(glob.glob(f"{ROOT}/raw/*.jpg"))
     if not files:
         print(f"no images in {ROOT}/raw/ — run capture_frames.py first")
         return 1
-    total_boxes = 0
+    total_boxes = written = unlabeled = skipped = 0
     for p in files:
+        name = os.path.splitext(os.path.basename(p))[0]
+        label_path = f"{ROOT}/labels/{name}.txt"
+        if args.only_missing and os.path.exists(label_path):
+            skipped += 1
+            continue
         img = cv2.imread(p)
         if img is None:
             print(f"unreadable: {p}")
             continue
         H, W = img.shape[:2]
-        dets = shrimp_tiled.detect_tiled(model, img)
+        dets = [d for d in shrimp_tiled.detect_tiled(model, img)
+                if d[0] >= args.min_conf]
+        if not dets:
+            # never write an empty label file — leave the frame unlabeled
+            unlabeled += 1
+            print(f"{name}: 0 box(es) at conf>={args.min_conf} — left unlabeled")
+            continue
         total_boxes += len(dets)
-        name = os.path.splitext(os.path.basename(p))[0]
-        with open(f"{ROOT}/labels/{name}.txt", "w") as f:
+        written += 1
+        with open(label_path, "w") as f:
             for _c, _cls, x1, y1, x2, y2 in dets:
                 f.write(xyxy_to_yolo(x1, y1, x2, y2, W, H) + "\n")
         cv2.imwrite(f"{ROOT}/annotated/{name}.jpg",
                     shrimp_tiled.annotate(img, dets))
         print(f"{name}: {len(dets)} box(es)")
-    print(f"done: {len(files)} images, {total_boxes} boxes "
+    print(f"done: {written} labeled, {unlabeled} left unlabeled (no boxes), "
+          f"{skipped} skipped (already labeled), {total_boxes} boxes "
           f"(REVIEW before training!)")
     return 0
 
