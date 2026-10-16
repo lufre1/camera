@@ -5,11 +5,10 @@ Raspberry Pi 5 tank camera: Flask MJPEG stream (`optimized_stream.py`, systemd
 (`shrimp_tiled.py`: tiled inference + motion gate + static-FP registry),
 labeling via the `/label` page, and a Kaggle fine-tune loop (kernel
 `lufre1/shrimp-yolo-finetune-v2`, source `notebooks/shrimp/push_v2/`).
-Kernel v5 (2026-10-15) is the 2-class fine-tune: base weights
-`lufre1/shrimp-weights-416`, data `lufre1/shrimp-in-domain-shrimp-snail-416`.
-**v5 run is in ERROR state (2026-10-16 check): the data dataset was never
-pushed to Kaggle (403), so the kernel died with "In-domain dataset not
-found". No 2-class weights exist anywhere.**
+The 2-class fine-tune (base weights `lufre1/shrimp-weights-416`, data
+`lufre1/shrimp-in-domain-shrimp-snail-416`) is trained: dataset pushed, kernel
+v20 COMPLETE 2026-10-16 (mAP50 0.966). Weights deployed as
+`shrimp_snail_416.pt` (manual, eval gate bypassed — see model registry).
 
 ## Environment
 
@@ -35,8 +34,9 @@ detection.
 - `shrimp_red_416.pt` — **default**, 8x2 @ 416
 - `shrimp_snail_416.pt` — 2-class (0=red_shrimp, 1=snail), 8x2 @ 416. Snail is
   a training-time contrast class; the live path publishes class 0 only.
-  NOTE: registered in the UI but **never trained** (v5 kernel failed — see
-  above); no weights exist. `shrimp_weights_416/best.pt` is the 1-class BASE
+  Trained 2026-10-16 (kernel v20, mAP50 0.966) and deployed manually the same
+  day — the eval gate declined (class-0 F1 0.829 vs baseline 0.836) and the
+  user chose to bypass it. `shrimp_weights_416/best.pt` is the 1-class BASE
   weights (copy of `shrimp_red_416.pt`), NOT 2-class output. Switching to it
   fails.
 - `set_config(model_name)` applies a profile to module globals; unknown names

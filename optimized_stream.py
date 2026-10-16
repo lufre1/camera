@@ -664,7 +664,7 @@ HTML_PAGE = """
                 if (data.status === "success") {
                     statusSpan.innerText = "Loaded " + data.model;
                 } else {
-                    statusSpan.innerText = "Error loading model.";
+                    statusSpan.innerText = "Error: " + (data.message || "unknown");
                 }
             });
         }
@@ -1783,6 +1783,9 @@ def switch_model():
     if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
                           "shrimp_red_n.pt", "shrimp_red_416.pt",
                           "shrimp_snail_416.pt"]:
+        if not os.path.isfile(new_model_name):
+            return jsonify({"status": "error",
+                            "message": f"model file not found on disk: {new_model_name}"}), 400
         try:
             with model_lock:
                 print(f"Switching model to {new_model_name}...")
