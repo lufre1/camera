@@ -9,6 +9,7 @@ import os
 import cv2
 import re
 import subprocess
+import urllib.request
 import psutil
 from flask import Flask, Response, render_template_string, jsonify, request, send_file, send_from_directory
 from flask_restful import Resource, Api
@@ -90,10 +91,19 @@ EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
 NEW_MODEL_PATH = "shrimp_red_416.pt"   # latest (deployed) model
 OLD_MODEL_PATH = "shrimp_red_n.pt"     # 2nd-most-recent (legacy 6x1@512)
-_new_model = None          # lazily loaded YOLO for the "new" layer
-_new_model_lock = Lock()
-_old_model = None          # lazily loaded YOLO for the "old" layer
-_old_model_lock = Lock()
+_eval_models = {}          # lazily loaded YOLO models for the eval layers,
+                           # keyed by filename (shared by the old/new pickers)
+_eval_models_lock = Lock()
+
+
+def _get_eval_model(name):
+    """Lazily load and cache an eval model by filename (thread-safe)."""
+    with _eval_models_lock:
+        m = _eval_models.get(name)
+        if m is None:
+            m = YOLO(name)
+            _eval_models[name] = m
+        return m
 
 # --- In-service frame collection (watching-only: zero extra camera wakes) ---
 COLLECT_ENABLED = True
@@ -199,6 +209,10 @@ output = StreamingOutput()
 
 # Stream resolution
 STREAM_W, STREAM_H = 2560, 1440
+
+# The other Pi's (raspberrypi3) MJPEG stream, proxied to the dashboard as the
+# "Pi 3" preview panel (see the /pi3_feed route).
+REMOTE_PI3_STREAM = "http://raspberrypi3:5000/video_feed"
 
 def _build_camera():
     """Create a fresh Picamera2 instance, detect the max sensor mode, and
@@ -453,6 +467,41 @@ def genFrames(sock=None):
             shrimp_track = shrimp_tiled.new_track_state()
             _schedule_camera_stop()  
 
+# --- Pi 3 preview: proxy the other Pi's (raspberrypi3) MJPEG stream ---
+def gen_pi3_frames(sock=None):
+    """Proxy the other Pi's (raspberrypi3) MJPEG stream through to the browser.
+
+    Holding a viewer connection to the remote /video_feed is what keeps its
+    camera running, so the remote camera only works while someone is watching
+    the Pi 3 preview. Reconnects with backoff if the remote drops; closes the
+    remote connection when the local viewer is gone so the remote can sleep."""
+    backoff = 1.0
+    while True:
+        if sock is not None and _client_gone(sock):
+            return
+        resp = None
+        try:
+            resp = urllib.request.urlopen(REMOTE_PI3_STREAM, timeout=15)
+            backoff = 1.0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break                      # remote ended the stream
+                if sock is not None and _client_gone(sock):
+                    return
+                yield chunk
+        except Exception as e:
+            print(f"[pi3 proxy] {e}", flush=True)
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        time.sleep(backoff)
+        backoff = min(backoff * 2, 10.0)
+
+
 # --- MAIN DASHBOARD HTML ---
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -503,7 +552,6 @@ HTML_PAGE = """
             </div>
             <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
             <a href="/label" class="full-screen-btn" style="background-color:#6f42c1;">🦐 Label Shrimp Dataset</a>
-            <a href="/label" id="btnLabelClip" class="full-screen-btn" style="background-color:#20c997;">🎬 Label Clip (temporal eval)</a>
             <a href="/eval" class="full-screen-btn" style="background-color:#17a2b8;">🧪 Eval Split (old/new/GT)</a>
             <a href="/compare" class="full-screen-btn" style="background-color:#e83e8c;">🧪 CONF Comparison</a>
             <a href="/api/shrimp_dets" target="_blank" class="full-screen-btn" style="background-color:#6c757d;">🔍 Detection Debug (JSON)</a>
@@ -552,6 +600,11 @@ HTML_PAGE = """
     <div id="streamStage" style="position: relative; max-width: 800px; border: 3px solid #333; border-radius: 8px; overflow: hidden;">
         <img src="/video_feed" id="streamFrame" style="display: block; width: 100%; height: auto;">
         <img id="shrimpOverlay" src="/shrimp_overlay.png" style="position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;">
+    </div>
+
+    <div id="pi3Stage" style="position: relative; max-width: 800px; margin-top: 20px; border: 3px solid #333; border-radius: 8px; overflow: hidden;">
+        <div style="position: absolute; top: 10px; left: 12px; z-index: 2; background: rgba(0,0,0,0.6); color: #fff; padding: 4px 12px; border-radius: 6px; font-family: Arial, sans-serif; font-weight: bold;">Pi 3</div>
+        <img src="/pi3_feed" style="display: block; width: 100%; height: auto;">
     </div>
 
     <script>
@@ -711,23 +764,6 @@ HTML_PAGE = """
             syncAIState(document.getElementById('ai_status'));
             refreshShrimp();
             setInterval(refreshShrimp, 3000);
-            const btnClip = document.getElementById('btnLabelClip');
-            if (btnClip) {
-                btnClip.addEventListener('click', async (e) => {
-                    e.preventDefault();
-                    try {
-                        const d = await (await fetch('/api/label/clips')).json();
-                        const clips = d.clips || [];
-                        if (clips.length) {
-                            window.location = '/label?clip=' + encodeURIComponent(clips[0]);
-                        } else {
-                            window.location = '/label';
-                        }
-                    } catch (err) {
-                        window.location = '/label';
-                    }
-                });
-            }
         });
     </script>
 </body>
@@ -1251,9 +1287,9 @@ def _write_label(label_path, lines):
 
 @app.route('/label')
 def label_page():
-    # ?clip=<name> pre-selects a clip in the label-set dropdown (used by the
-    # dashboard's "Label Clip" button). The value is injected into the page's
-    # JS so the queue loads for that clip on first paint.
+    # ?clip=<name> pre-selects a clip in the label-set dropdown. The value is
+    # injected into the page's JS so the queue loads for that clip on first
+    # paint.
     clip = request.args.get("clip", "")
     if clip and ("/" in clip or "\\" in clip or clip.startswith(".")):
         clip = ""
@@ -1455,6 +1491,10 @@ EVAL_PAGE = """
         <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:#00e676"></span> New model</label>
         <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:#4da6ff"></span> Ground truth</label>
     </div>
+    <div class="bar">
+        <label>Old model: <select id="selOld"></select></label>
+        <label>New model: <select id="selNew"></select></label>
+    </div>
     <div id="stage">
         <img id="frame" alt="" crossorigin="anonymous">
         <img id="layerOld" class="layer" alt="" style="display:none">
@@ -1475,6 +1515,8 @@ const chk = {
     new: document.getElementById('chkNew'),
     gt: document.getElementById('chkGt')
 };
+const selOld = document.getElementById('selOld');
+const selNew = document.getElementById('selNew');
 
 function syncLayers() {
     for (const k of ['old', 'new', 'gt']) {
@@ -1490,7 +1532,13 @@ async function loadFrame() {
     const errors = [];
     for (const k of ['old', 'new', 'gt']) {
         if (blobUrls[k]) { URL.revokeObjectURL(blobUrls[k]); blobUrls[k] = null; }
-        const url = '/eval/annotated/' + encodeURIComponent(name) + '/' + k + '.png?t=' + Date.now();
+        let url = '/eval/annotated/' + encodeURIComponent(name) + '/' + k + '.png';
+        if (k === 'gt') {
+            url += '?t=' + Date.now();
+        } else {
+            const sel = k === 'old' ? selOld : selNew;
+            url += '?model=' + encodeURIComponent(sel.value) + '&t=' + Date.now();
+        }
         try {
             const res = await fetch(url);
             if (res.ok) {
@@ -1512,6 +1560,21 @@ async function loadFrame() {
 async function init() {
     const d = await (await fetch('/api/eval/frames')).json();
     frames = d.frames;
+    const md = await (await fetch('/api/eval/models')).json();
+    const models = md.models || [];
+    for (const sel of [selOld, selNew]) {
+        sel.innerHTML = '';
+        for (const m of models) {
+            const o = document.createElement('option');
+            o.value = m;
+            o.textContent = m;
+            sel.appendChild(o);
+        }
+    }
+    selOld.value = models.includes('shrimp_red_n.pt') ? 'shrimp_red_n.pt' : (models[0] || '');
+    selNew.value = models.includes('shrimp_red_416.pt') ? 'shrimp_red_416.pt' : (models[0] || '');
+    selOld.onchange = loadFrame;
+    selNew.onchange = loadFrame;
     if (!frames.length) { document.getElementById('status').innerText = 'no eval frames'; return; }
     syncLayers();
     loadFrame();
@@ -1558,28 +1621,6 @@ def _eval_gt_boxes(name, W, H):
     return boxes
 
 
-def _get_new_model():
-    """Lazily load and cache the 'new' model (thread-safe)."""
-    global _new_model
-    if _new_model is None:
-        with _new_model_lock:
-            if _new_model is None:
-                _new_model = YOLO(NEW_MODEL_PATH)
-    return _new_model
-
-
-def _get_old_model():
-    """Lazily load and cache the 'old' (second-most-recent) model (thread-safe).
-    Loaded from OLD_MODEL_PATH, not the live-stream model, so the 'old' layer
-    always shows the previous model even though the live stream runs 'new'."""
-    global _old_model
-    if _old_model is None:
-        with _old_model_lock:
-            if _old_model is None:
-                _old_model = YOLO(OLD_MODEL_PATH)
-    return _old_model
-
-
 @app.route('/eval')
 def eval_page():
     return render_template_string(EVAL_PAGE)
@@ -1588,6 +1629,12 @@ def eval_page():
 @app.route('/api/eval/frames')
 def eval_frames():
     return jsonify({"frames": _eval_frames()})
+
+
+@app.route('/api/eval/models')
+def eval_models():
+    return jsonify({"models": [n for n in shrimp_tiled.MODEL_CONFIGS
+                               if os.path.isfile(n)]})
 
 
 @app.route('/eval/frame/<name>')
@@ -1603,7 +1650,9 @@ def eval_frame(name):
 @app.route('/eval/annotated/<name>/<layer>.png')
 def eval_annotated(name, layer):
     """Return a transparent PNG overlay of boxes for one layer:
-    old=red (second-most-recent model), new=green (latest model), gt=blue (labels)."""
+    old=red, new=green, gt=blue (labels). For old/new, ?model=<name> picks
+    which shrimp model renders the layer (defaults: OLD_MODEL_PATH /
+    NEW_MODEL_PATH)."""
     if "/" in name or "\\" in name or name.startswith("."):
         return "bad name", 400
     if layer not in ("old", "new", "gt"):
@@ -1621,13 +1670,16 @@ def eval_annotated(name, layer):
         color = (255, 165, 0)  # BGR blue
         prefix = "GT"
     else:
-        model_path = OLD_MODEL_PATH if layer == "old" else NEW_MODEL_PATH
-        if not os.path.isfile(model_path):
-            return f"model not found: {model_path}", 404
-        # Tile each layer at its own true training config (old=6x1@512,
-        # new=416px@416) so the before/after overlay is a fair comparison.
-        shrimp_tiled.set_config(os.path.basename(model_path))
-        m = _get_old_model() if layer == "old" else _get_new_model()
+        model_name = request.args.get("model") or (
+            OLD_MODEL_PATH if layer == "old" else NEW_MODEL_PATH)
+        if model_name not in shrimp_tiled.MODEL_CONFIGS:
+            return f"unknown model: {model_name}", 400
+        if not os.path.isfile(model_name):
+            return f"model not found: {model_name}", 404
+        # Tile each layer at its own true training config so the
+        # before/after overlay is a fair comparison.
+        shrimp_tiled.set_config(model_name)
+        m = _get_eval_model(model_name)
         dets = shrimp_tiled.detect_tiled(m, img)
         boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
         color = (0, 0, 255) if layer == "old" else (118, 230, 0)  # BGR red / green
@@ -1662,6 +1714,29 @@ def video_feed():
                     and _client_gone(sock)):
                 print("Reaping disconnected viewer (socket gone) — closing generator",
                       flush=True)
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+
+    reaper = threading.Thread(target=_reap, daemon=True)
+    reaper.start()
+
+    return Response(gen, mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/pi3_feed')
+def pi3_feed():
+    """Proxy the other Pi's (raspberrypi3) MJPEG stream to the browser as the
+    "Pi 3" dashboard preview. Mirrors /video_feed's reaper so a disconnected
+    viewer releases the (remote) connection promptly."""
+    sock = request.environ.get('werkzeug.socket')
+    gen = gen_pi3_frames(sock)
+
+    def _reap():
+        while inspect.getgeneratorstate(gen) != "GEN_CLOSED":
+            time.sleep(3)
+            if (inspect.getgeneratorstate(gen) != "GEN_CLOSED"
+                    and _client_gone(sock)):
                 try:
                     gen.close()
                 except Exception:

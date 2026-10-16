@@ -7,6 +7,9 @@ labeling via the `/label` page, and a Kaggle fine-tune loop (kernel
 `lufre1/shrimp-yolo-finetune-v2`, source `notebooks/shrimp/push_v2/`).
 Kernel v5 (2026-10-15) is the 2-class fine-tune: base weights
 `lufre1/shrimp-weights-416`, data `lufre1/shrimp-in-domain-shrimp-snail-416`.
+**v5 run is in ERROR state (2026-10-16 check): the data dataset was never
+pushed to Kaggle (403), so the kernel died with "In-domain dataset not
+found". No 2-class weights exist anywhere.**
 
 ## Environment
 
@@ -32,8 +35,10 @@ detection.
 - `shrimp_red_416.pt` — **default**, 8x2 @ 416
 - `shrimp_snail_416.pt` — 2-class (0=red_shrimp, 1=snail), 8x2 @ 416. Snail is
   a training-time contrast class; the live path publishes class 0 only.
-  NOTE: registered in the UI but not yet deployed to the repo root (weights in
-  `shrimp_weights_416/best.pt`) — switching to it fails until deployed.
+  NOTE: registered in the UI but **never trained** (v5 kernel failed — see
+  above); no weights exist. `shrimp_weights_416/best.pt` is the 1-class BASE
+  weights (copy of `shrimp_red_416.pt`), NOT 2-class output. Switching to it
+  fails.
 - `set_config(model_name)` applies a profile to module globals; unknown names
   fall back to the default with a warning. `SHRIMP_MODELS` = registry keys.
 - Adding a model: registry entry + `switch_model()` allowed list + dropdown
@@ -76,6 +81,18 @@ detection.
 - Update: `kaggle datasets version -p <folder> -r zip -m "<notes>"`.
 - `kaggle kernels push` auto-runs. Status: `kaggle kernels status owner/kernel`;
   logs: `kaggle kernels logs` (plural). Pull a failed run's log before changes.
+
+## Roboflow quirks
+
+- Pretrained-weight download (`GET /{ws}/{proj}/{v}/ptFile`, i.e.
+  `version.models()[0].download()`) is a **premium-plan** feature — this key
+  gets 404 "missing permissions". Don't plan around downloading Universe model
+  weights; hosted inference (`detect.roboflow.com`) works.
+- Universe search endpoint: `api.roboflow.com/universe/search?api_key=...&q=...`
+  — `api.roboflow.com/search` silently ignores `q`.
+- Public snail models do NOT detect our tank snails (0/7 GT at conf 0.1,
+  2026-10-16 test) — in-domain bootstrapping is the only viable auto-annotation
+  path for snails.
 
 ## Secrets
 
