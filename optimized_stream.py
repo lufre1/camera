@@ -860,6 +860,7 @@ LABEL_PAGE = """
         </select>
         <button class="size" id="btnReload">↻ Reload</button>
         <button class="size" id="btnMode" style="background:#6f42c1;color:#fff;">Review labeled</button>
+        <label style="font-size:13px;color:#9aa;margin-left:8px"><input type="checkbox" id="chkSnails"> 🐌 with snails</label>
     </div>
     <div class="bar">
         <button class="nav" id="btnPrev">← Prev</button>
@@ -997,8 +998,10 @@ function addBox(x1, y1, x2, y2) {
 }
 
 async function loadQueue() {
-    const q = clip ? '?clip=' + encodeURIComponent(clip) : '';
-    const d = await (await fetch('/api/label/frames' + q + (q ? '&' : '?') + 'mode=' + mode)).json();
+    const snails = (mode === 'review' && document.getElementById('chkSnails').checked) ? '1' : '0';
+    let q = clip ? '?clip=' + encodeURIComponent(clip) : '';
+    q += (q ? '&' : '?') + 'mode=' + mode + '&snails=' + snails;
+    const d = await (await fetch('/api/label/frames' + q)).json();
     queue = d.frames;
     idx = 0;
     updateStatus(d);
@@ -1129,6 +1132,9 @@ document.getElementById('btnMode').onclick = () => {
     document.getElementById('stage').style.display = 'inline-block';
     loadQueue();
 };
+document.getElementById('chkSnails').onchange = () => {
+    if (mode === 'review') loadQueue();
+};
 document.getElementById('btnGrow').onclick = () => { sizeW += 10; sizeH = Math.round(sizeW * 0.55); updateSize(); };
 document.getElementById('btnShrink').onclick = () => { sizeW = Math.max(40, sizeW - 10); sizeH = Math.round(sizeW * 0.55); updateSize(); };
 function updateSize() {
@@ -1251,9 +1257,10 @@ def _label_counts(clip=None):
     return unlabeled, labeled, skipped
 
 
-def _labeled_frames(clip=None):
+def _labeled_frames(clip=None, snails=False):
     """Names of frames that have a non-empty label file (shrimp boxes), else [].
-    Mirrors _label_counts but collects the labeled names for review."""
+    Mirrors _label_counts but collects the labeled names for review.
+    If snails=True, only frames whose label file has a class-1 (snail) row."""
     raw_dir, lbl_dir = _label_dirs(clip)
     if raw_dir is None:
         return []
@@ -1262,8 +1269,18 @@ def _labeled_frames(clip=None):
         for f in sorted(x for x in os.listdir(raw_dir)
                         if x.lower().endswith((".jpg", ".jpeg", ".png"))):
             lp = os.path.join(lbl_dir, os.path.splitext(f)[0] + ".txt")
-            if os.path.exists(lp) and os.path.getsize(lp) > 0:
-                labeled.append(f)
+            if not (os.path.exists(lp) and os.path.getsize(lp) > 0):
+                continue
+            if snails:
+                has_snail = False
+                with open(lp) as fh:
+                    for line in fh:
+                        if line.split() and line.split()[0] == "1":
+                            has_snail = True
+                            break
+                if not has_snail:
+                    continue
+            labeled.append(f)
     return labeled
 
 
@@ -1314,9 +1331,10 @@ def label_clips():
 def label_frames():
     clip = request.args.get("clip")
     mode = request.args.get("mode", "label")
+    snails = request.args.get("snails") == "1"
     unlabeled, labeled, skipped = _label_counts(clip)
     if mode == "review":
-        frames = _labeled_frames(clip)
+        frames = _labeled_frames(clip, snails=snails)
         return jsonify({"frames": frames, "labeled": labeled,
                         "skipped": skipped,
                         "total": len(frames)})

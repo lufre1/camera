@@ -132,6 +132,7 @@ CONF_BY_SIZE = [             # (min_side_max, conf): for boxes with min-side < m
     (float("inf"), CONF),    # everything else keeps the swept CONF
 ]
 CONF_MIN = min(c for _, c in CONF_BY_SIZE)   # lowest threshold used at inference
+CONF_SHRIMP = 0.5   # per-class minimum for shrimp (class 0); overrides the size ladder
 
 # ---------- Phase 1.3: per-model tiling config (2026-09-29) ----------
 # Each shrimp model is trained on a specific tiling layout + resolution, and
@@ -235,7 +236,8 @@ def _finalize_dets(dets, rw, rh):
         return []
     # Per-size confidence ladder: keep a box only if its conf clears the
     # threshold for its size (tiny boxes get a lower bar, big boxes keep CONF).
-    dets = [d for d in dets if d[0] >= _conf_for(min(d[5] - d[3], d[4] - d[2]))]
+    dets = [d for d in dets if d[0] >= (CONF_SHRIMP if d[1] == 0
+                                      else _conf_for(min(d[5] - d[3], d[4] - d[2])))]
     if not dets:
         return []
     # NMS across overlapping tiles.
