@@ -46,6 +46,12 @@ SHRIMP_DETECT_INTERVAL = 0.0   # no sleep between passes (continuous inference);
                                 # cycle ~= pass time (~1.9 s with 8 tiles on the Pi)
                                 # for the snappiest tracking. 2026-09-27: 0.5 -> 0.0
                                 # (2026-09-26: 4.0 -> 0.5).
+# Focused-pass cadence (2026-10-18): while tracks are active the worker re-infers
+# only the tiles around the last-seen shrimp (a few tiles, ~0.6 s) instead of the
+# full 16-tile sweep (~2.5 s), so the box tracks the target several times per
+# second. A full sweep still runs every FULL_SWEEP_EVERY-th pass to catch shrimp
+# that entered since the last sweep (and whenever no track is active).
+SHRIMP_FULL_SWEEP_EVERY = 3
 _shrimp_dets = []              # latest detections: [[conf, cls, x1, y1, x2, y2], ...]
 _shrimp_dets_lock = Lock()
 _last_frame = None             # latest encoded frame for the shrimp worker;
@@ -138,6 +144,7 @@ def _shrimp_worker():
     the worker inferred on the stale frame 24/7 and burned ~1 CPU core even
     with nobody watching."""
     global _shrimp_dets, _shrimp_last_update
+    sweep_counter = 0   # counts inference passes; forces a full sweep periodically
     while True:
         time.sleep(SHRIMP_DETECT_INTERVAL)
         try:
@@ -167,9 +174,22 @@ def _shrimp_worker():
                     with _shrimp_dets_lock:
                         _shrimp_dets = partial
                         _shrimp_last_update = time.time()
+                # Focused pass: while tracks are active, re-infer only the tiles
+                # around the last-seen shrimp (several times faster than the full
+                # sweep) so the box tracks the target snappier. A full sweep runs
+                # every SHRIMP_FULL_SWEEP_EVERY-th pass to catch new shrimp, and
+                # whenever no track is active (focus_tile_indices -> None).
+                sweep_counter += 1
+                active_boxes = [t[:4] for t in shrimp_track["tracks"] if t[4] == 0]
+                if sweep_counter % SHRIMP_FULL_SWEEP_EVERY == 0:
+                    tile_idx = None
+                else:
+                    tile_idx = shrimp_tiled.focus_tile_indices(
+                        img.shape[1], img.shape[0], active_boxes)
                 dets = shrimp_tiled.update(shrimp_state, model, img,
                                            track_state=shrimp_track,
-                                           on_tile=_publish_partial)
+                                           on_tile=_publish_partial,
+                                           tile_indices=tile_idx)
                 # Phase 1.4: temporal tracking on top of the gated output. The
                 # tracker holds a track through a few empty passes (so a resting
                 # shrimp that momentarily fails the motion gate stays visible)
@@ -609,12 +629,12 @@ HTML_PAGE = """
 
     <script>
         // Poll the transparent box overlay (server re-encodes only when boxes
-        // change) and stack it over the raw stream. ~700 ms keeps the box snappy
-        // without hammering the Pi.
+        // change) and stack it over the raw stream. ~250 ms keeps the box snappy
+        // (the overlay is a cached small PNG, so this is a cheap GET).
         (function pollOverlay() {
             const ov = document.getElementById('shrimpOverlay');
             if (!ov) return;
-            setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 700);
+            setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 250);
         })();
     </script>
 
@@ -808,7 +828,7 @@ CAM_HTML_PAGE = """
         (function pollOverlay() {
             const ov = document.getElementById('shrimpOverlay');
             if (!ov) return;
-            setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 700);
+            setInterval(() => { ov.src = '/shrimp_overlay.png?t=' + Date.now(); }, 250);
         })();
     </script>
 </body>
@@ -1505,13 +1525,13 @@ EVAL_PAGE = """
         <span id="status">loading…</span>
     </div>
     <div class="bar legend">
-        <label><input type="checkbox" id="chkOld" checked><span class="swatch" style="background:#ff3b30"></span> Old model</label>
-        <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:#00e676"></span> New model</label>
+        <label><input type="checkbox" id="chkOld" checked><span class="swatch" style="background:#ff3b30"></span> Model A</label>
+        <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:#00e676"></span> Model B</label>
         <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:#4da6ff"></span> Ground truth</label>
     </div>
     <div class="bar">
-        <label>Old model: <select id="selOld"></select></label>
-        <label>New model: <select id="selNew"></select></label>
+        <label>Model A: <select id="selOld"></select></label>
+        <label>Model B: <select id="selNew"></select></label>
     </div>
     <div id="stage">
         <img id="frame" alt="" crossorigin="anonymous">
@@ -1651,8 +1671,14 @@ def eval_frames():
 
 @app.route('/api/eval/models')
 def eval_models():
-    return jsonify({"models": [n for n in shrimp_tiled.MODEL_CONFIGS
-                               if os.path.isfile(n)]})
+    """All .pt models in the repo root so any of them can be compared on the
+    eval split. Registry models (with a true tiling profile) come first, then
+    the rest (they run with the default 416 profile via set_config fallback)."""
+    names = sorted(f for f in os.listdir(_REPO)
+                   if f.endswith(".pt") and os.path.isfile(os.path.join(_REPO, f)))
+    reg = [n for n in names if n in shrimp_tiled.MODEL_CONFIGS]
+    rest = [n for n in names if n not in shrimp_tiled.MODEL_CONFIGS]
+    return jsonify({"models": reg + rest})
 
 
 @app.route('/eval/frame/<name>')
@@ -1690,15 +1716,19 @@ def eval_annotated(name, layer):
     else:
         model_name = request.args.get("model") or (
             OLD_MODEL_PATH if layer == "old" else NEW_MODEL_PATH)
-        if model_name not in shrimp_tiled.MODEL_CONFIGS:
-            return f"unknown model: {model_name}", 400
-        if not os.path.isfile(model_name):
+        if ("/" in model_name or "\\" in model_name
+                or model_name.startswith(".") or not model_name.endswith(".pt")
+                or not os.path.isfile(model_name)):
             return f"model not found: {model_name}", 404
-        # Tile each layer at its own true training config so the
-        # before/after overlay is a fair comparison.
-        shrimp_tiled.set_config(model_name)
+        # Tile each layer at its own true training config so the comparison is
+        # fair (set_config falls back to the default 416 profile for models
+        # without a registry entry). Hold model_lock — the same lock the live
+        # worker holds for its pass — so an eval request can't swap the shared
+        # tiling globals out from under a pass in flight.
         m = _get_eval_model(model_name)
-        dets = shrimp_tiled.detect_tiled(m, img)
+        with model_lock:
+            shrimp_tiled.set_config(model_name)
+            dets = shrimp_tiled.detect_tiled(m, img)
         boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
         color = (0, 0, 255) if layer == "old" else (118, 230, 0)  # BGR red / green
         prefix = "old" if layer == "old" else "new"

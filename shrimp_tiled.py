@@ -41,11 +41,13 @@ TILE_ROWS = 2            # tiles down (2026-10-01: 1 -> 2 when the ROI was widen
                          # per-tile resolution stays high enough for the small
                          # shrimp. 8x2 @ 416 keeps the shrimp large enough to
                          # detect (verified on live frames).)
-TILE_OVERLAP = 0.10      # fraction of a tile size used as overlap
-                         # (2026-10-01: 0.25 -> 0.10 to cut redundant pixels on
-                         # the CPU path; per-tile resolution is unchanged so no
-                         # retrain is needed — overlap only affects cross-tile
-                         # duplicate suppression, already handled by NMS)
+TILE_OVERLAP = 0.0       # fraction of a tile size used as overlap
+                          # (2026-10-01: 0.25 -> 0.10 to cut redundant pixels on
+                          # the CPU path; 2026-10-18: 0.10 -> 0.0 — eval split
+                          # shows ov=0.0 is ~4% faster AND higher F1 (0.863 vs
+                          # 0.854, P 0.895 vs 0.846) since NMS already suppresses
+                          # cross-tile duplicates; per-tile resolution unchanged,
+                          # so no retrain is needed)
 IMGSZ = 416              # inference resolution per tile (2026-09-28: 512 -> 416 after
                           # an empirical sweep on the held-out eval set: 6x1@416 is
                           # faster (1.36 s vs 1.63 s/pass) AND higher F1 (0.808 vs
@@ -145,7 +147,7 @@ MODEL_CONFIGS = {
     # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 (true to its training).
     "shrimp_red_n.pt": dict(
         ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
-        TILE_COLS=6, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=512,
+        TILE_COLS=6, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=512,
         CONF_BY_SIZE=[(40, 0.22), (float("inf"), 0.25)],
         MOTION_GATE_TINY_MAX=40,
     ),
@@ -158,7 +160,7 @@ MODEL_CONFIGS = {
     # tiny<40 -> 0.25, else -> 0.15 (F1 0.704 -> 0.716).
     "shrimp_red_416.pt": dict(
         ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
-        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=416,
+        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         MOTION_GATE_TINY_MAX=40,
     ),
@@ -168,7 +170,7 @@ MODEL_CONFIGS = {
     # the live path filters to class 0 (see update()).
     "shrimp_snail_416.pt": dict(
         ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
-        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.10, IMGSZ=416,
+        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         MOTION_GATE_TINY_MAX=40,
     ),
@@ -215,6 +217,35 @@ def _tiles(w, h, cols, rows, overlap):
     return tiles
 
 
+def focus_tile_indices(W, H, track_boxes, pad_frac=0.5):
+    """Tile positions (indexes into the full _tiles() list) whose rect intersects
+    any track box grown by pad_frac of a tile size in each direction.
+
+    The live worker uses this to run a FOCUSED pass while tracks are active: only
+    the tiles around a confirmed shrimp are re-inferred, so the box updates
+    several times per second instead of once per full 16-tile sweep. The tile
+    grid (size/scale) is unchanged — a subset of the same tiles — so no retrain.
+    Returns None when track_boxes is empty (caller then runs the full grid).
+    """
+    if not track_boxes:
+        return None
+    x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
+    x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
+    rw, rh = x1 - x0, y1 - y0
+    tw, th = rw / TILE_COLS, rh / TILE_ROWS
+    tiles = _tiles(rw, rh, TILE_COLS, TILE_ROWS, TILE_OVERLAP)
+    idx = set()
+    for (bx1, by1, bx2, by2) in track_boxes:
+        gx1 = (bx1 - x0) - tw * pad_frac
+        gy1 = (by1 - y0) - th * pad_frac
+        gx2 = (bx2 - x0) + tw * pad_frac
+        gy2 = (by2 - y0) + th * pad_frac
+        for i, (tx0, ty0, tx1, ty1) in enumerate(tiles):
+            if tx0 < gx2 and tx1 > gx1 and ty0 < gy2 and ty1 > gy1:
+                idx.add(i)
+    return idx or None
+
+
 def _conf_for(min_side):
     """Effective confidence threshold for a box of the given min-side (px)."""
     for max_side, conf in CONF_BY_SIZE:
@@ -250,7 +281,7 @@ def _finalize_dets(dets, rw, rh):
     return [dets[i] for i in keep]
 
 
-def detect_tiled(model, img, on_tile=None):
+def detect_tiled(model, img, on_tile=None, tile_indices=None):
     """Run tiled detection; return list of [conf, cls, x1, y1, x2, y2] in full-frame pixels.
 
     Tiles are inferred one at a time (per-tile model() calls). Batching all tiles
@@ -260,14 +291,21 @@ def detect_tiled(model, img, on_tile=None):
     on_tile (optional): callback invoked after each tile's detections are merged
     into the running list, with the current filtered dets (a fresh list). Used by
     the live worker to publish partial boxes before the full pass completes.
+
+    tile_indices (optional): subset of tile positions (indexes into the full
+    _tiles() list) to infer; None runs every tile. The live worker passes the
+    tiles around active tracks (focus_tile_indices) for a faster focused pass.
     """
     H, W = img.shape[:2]
     x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
     x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
     roi = img[y0:y1, x0:x1]
     rh, rw = roi.shape[:2]
+    all_tiles = _tiles(rw, rh, TILE_COLS, TILE_ROWS, TILE_OVERLAP)
+    if tile_indices is not None:
+        all_tiles = [all_tiles[i] for i in sorted(tile_indices)]
     dets = []
-    for tx0, ty0, tx1, ty1 in _tiles(rw, rh, TILE_COLS, TILE_ROWS, TILE_OVERLAP):
+    for tx0, ty0, tx1, ty1 in all_tiles:
         tile = roi[ty0:ty1, tx0:tx1]
         r = model(tile, imgsz=IMGSZ, conf=CONF_MIN, verbose=False)[0]
         if r.boxes is not None:
@@ -325,11 +363,14 @@ def _active_track(track_state, box):
     return False
 
 
-def update(state, model, img, track_state=None, on_tile=None):
+def update(state, model, img, track_state=None, on_tile=None, tile_indices=None):
     """Gated detection: tiled inference, then motion gate, shape priors and
     the static-FP registry. Returns the same box format as detect_tiled()
     ([conf, cls, x1, y1, x2, y2] in full-frame pixels); this pass's rejected
     boxes are stored in state["rejected"] for /api/shrimp_dets.
+
+    tile_indices (optional): forwarded to detect_tiled(); a subset of tiles to
+    infer (the live worker's focused pass around active tracks). None = full grid.
 
     track_state (optional): the Phase 1.4 tracker state. A location currently
     held by an active (non-missed) track is a confirmed real shrimp, so it is
@@ -384,7 +425,7 @@ def update(state, model, img, track_state=None, on_tile=None):
     def _on_tile(partial):
         if on_tile is not None:
             on_tile([d for d in partial if d[1] == 0])
-    dets = detect_tiled(model, img, on_tile=_on_tile)
+    dets = detect_tiled(model, img, on_tile=_on_tile, tile_indices=tile_indices)
     dets = [d for d in dets if d[1] == 0]
 
     # --- prune registry: expired, or the region is moving again ---

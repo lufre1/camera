@@ -13,10 +13,18 @@ The snail model is 1-class (its class 0 = snail); detections are remapped to
 class 1 in the label files. Only raw/ is touched — the held-out eval split
 (shrimp_dataset/eval/) is never auto-annotated.
 
+With --replace, each target frame's label file is REWRITTEN as its class-0
+(shrimp) rows + the new snail rows: pre-existing class-1 rows (from an older
+annotator pass) are dropped. Use it together with --skip-list so that only
+unrefined frames are rewritten.
+
 Usage:
     python3 annotate_snails.py                 # annotate all raw frames
     python3 annotate_snails.py --min-conf 0.25 # lower the snail conf threshold
     python3 annotate_snails.py --dry-run       # report what would be added
+    sudo python3 annotate_snails.py --min-conf 0.30 \\
+        --skip-list shrimp_dataset/snail_refined.txt \\
+        --backup-dir shrimp_dataset/labels_bak_pre_v3 --replace
 """
 import argparse
 import glob
@@ -103,7 +111,23 @@ def main():
                     help="snail confidence threshold (default 0.30)")
     ap.add_argument("--dry-run", action="store_true",
                     help="report what would be added without writing")
+    ap.add_argument("--skip-list", default=None, metavar="FILE",
+                    help="one frame stem per line; those frames are never "
+                         "touched (e.g. user-refined frames)")
+    ap.add_argument("--backup-dir", default=None, metavar="DIR",
+                    help="back up LABELS to DIR before writing (DIR must not "
+                         "exist yet)")
+    ap.add_argument("--replace", action="store_true",
+                    help="rewrite each target frame as shrimp rows + new "
+                         "snail rows (drops pre-existing snail rows) instead "
+                         "of appending; frames with no new detection are "
+                         "rewritten without snail rows")
     args = ap.parse_args()
+
+    skip = set()
+    if args.skip_list:
+        with open(args.skip_list) as f:
+            skip = {l.strip() for l in f if l.strip()}
 
     model_path = os.path.join(ROOT, MODEL)
     if not os.path.isfile(model_path):
@@ -126,26 +150,34 @@ def main():
         print(f"no images in {RAW}")
         return 1
 
-    if not args.dry_run and not os.path.isdir(BACKUP):
-        shutil.copytree(LABELS, BACKUP)
-        print(f"backed up labels -> {BACKUP}")
+    if not args.dry_run:
+        if args.backup_dir:
+            if os.path.exists(args.backup_dir):
+                print(f"refusing: backup dir already exists: {args.backup_dir}")
+                return 1
+            shutil.copytree(LABELS, args.backup_dir)
+            print(f"backed up labels -> {args.backup_dir}")
+        elif not os.path.isdir(BACKUP):
+            shutil.copytree(LABELS, BACKUP)
+            print(f"backed up labels -> {BACKUP}")
 
-    n_frames = n_added = n_skip_dup = n_skip_shrimp = 0
+    n_frames = n_added = n_skip_dup = n_skip_shrimp = n_dropped = 0
     touched = []
     for p in files:
         name = os.path.splitext(os.path.basename(p))[0]
-        if name in eval_stems:
+        if name in eval_stems or name in skip:
             continue
         img = cv2.imread(p)
         if img is None:
             continue
         H, W = img.shape[:2]
         dets = _snail_dets(model, img, args.min_conf)
-        if not dets:
-            continue
         lp = os.path.join(LABELS, name + ".txt")
         existing = _parse(lp, W, H)
-        existing_snails = [b for (c, *b) in existing if c == 1]
+        # In replace mode the pre-existing snail rows are being discarded, so
+        # they must not suppress new detections.
+        existing_snails = [] if args.replace else \
+            [b for (c, *b) in existing if c == 1]
         existing_shrimp = [b for (c, *b) in existing if c == 0]
         new_rows = []
         for (c, bx1, by1, bx2, by2) in dets:
@@ -161,17 +193,40 @@ def main():
             w = (bx2 - bx1) / W
             h = (by2 - by1) / H
             new_rows.append(f"1 {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
-        if not new_rows:
-            continue
-        n_frames += 1
-        n_added += len(new_rows)
-        touched.append((name, len(new_rows)))
-        if not args.dry_run:
-            with open(lp, "a") as f:
-                for row in new_rows:
-                    f.write(row + "\n")
+        if args.replace:
+            n_dropped += len(existing) - len(existing_shrimp)
+            n_frames += 1
+            n_added += len(new_rows)
+            if new_rows:
+                touched.append((name, len(new_rows)))
+            if not args.dry_run and (os.path.exists(lp) or new_rows):
+                # Read the shrimp rows BEFORE truncating the file.
+                old_shrimp = []
+                if os.path.exists(lp):
+                    with open(lp) as rf:
+                        old_shrimp = [l for l in rf if l.startswith("0 ")]
+                with open(lp, "w") as f:
+                    for line in old_shrimp:
+                        f.write(line if line.endswith("\n") else line + "\n")
+                    for row in new_rows:
+                        f.write(row + "\n")
+        else:
+            if not new_rows:
+                continue
+            n_frames += 1
+            n_added += len(new_rows)
+            touched.append((name, len(new_rows)))
+            if not args.dry_run:
+                with open(lp, "a") as f:
+                    for row in new_rows:
+                        f.write(row + "\n")
 
-    print(f"frames with new snail boxes: {n_frames}   boxes added: {n_added}")
+    if args.replace:
+        print(f"frames rewritten: {n_frames}   "
+              f"frames with new snail boxes: {len(touched)}   "
+              f"boxes added: {n_added}   old snail rows dropped: {n_dropped}")
+    else:
+        print(f"frames with new snail boxes: {n_frames}   boxes added: {n_added}")
     print(f"skipped (dup snail): {n_skip_dup}   "
           f"skipped (overlaps shrimp): {n_skip_shrimp}")
     for name, n in touched:

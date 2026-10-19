@@ -12,6 +12,12 @@ Sources:
   - frames with >=1 class-1 (snail) row -> snail frames (positives)
   - other frames -> background negatives
 
+With --refined-list FILE (one frame stem per line), ONLY the listed frames are
+used as positive sources. Snail-labeled frames NOT in the list (e.g. frames
+whose snail rows were auto-annotated by a previous annotator version and never
+user-refined) are excluded entirely — not as positives and not as background,
+because their crops contain unlabeled snails.
+
 Crops are sampled at the live tiler's tile scale (shrimp_tiled profile) so the
 annotator's inference matches training. Positives are anchored on snail boxes
 (jittered); negatives are random crops with no snail. Snail frames are split by
@@ -21,6 +27,7 @@ near-duplicate leakage).
 Usage:
     python3 pack_snail_bootstrap.py            # dry run: build folder, print next steps
     python3 pack_snail_bootstrap.py --push     # also push to Kaggle
+    python3 pack_snail_bootstrap.py --refined-list shrimp_dataset/snail_refined.txt
 """
 import argparse
 import json
@@ -153,7 +160,19 @@ def main():
                     help="push the dataset to Kaggle with the kaggle CLI")
     ap.add_argument("--model", default="shrimp_red_416.pt",
                     help="tiling profile (a key of shrimp_tiled.MODEL_CONFIGS)")
+    ap.add_argument("--refined-list", default=None, metavar="FILE",
+                    help="one frame stem per line; only these frames provide "
+                         "positive crops (auto-annotated, unrefined snail "
+                         "frames are excluded entirely)")
     args = ap.parse_args()
+
+    refined = None
+    if args.refined_list:
+        with open(args.refined_list) as f:
+            refined = {l.strip() for l in f if l.strip()}
+        if not refined:
+            print(f"REFUSING: refined list is empty: {args.refined_list}")
+            return 1
 
     shrimp_tiled.set_config(args.model)
     dataset_id = "shrimp-snail-bootstrap-416"
@@ -165,6 +184,7 @@ def main():
 
     snail_frames = []   # (stem, img_path, snail_boxes)
     other_frames = []   # (stem, img_path)
+    n_excluded = 0
     for lf in sorted(os.listdir(LABELS)):
         if not lf.endswith(".txt"):
             continue
@@ -186,12 +206,17 @@ def main():
         boxes = _parse_boxes(os.path.join(LABELS, lf), W, H)
         snails = [b for b in boxes if b[0] == 1]
         if snails:
+            if refined is not None and stem not in refined:
+                n_excluded += 1
+                continue
             snail_frames.append((stem, img, snails))
         else:
             other_frames.append((stem, img))
 
     n_snail_boxes = sum(len(s[2]) for s in snail_frames)
     print(f"snail frames: {len(snail_frames)}  snail boxes: {n_snail_boxes}")
+    if refined is not None:
+        print(f"excluded unrefined snail frames: {n_excluded}")
     print(f"other frames (background pool): {len(other_frames)}")
     if not snail_frames:
         print("REFUSING: no snail-labeled frames found")
