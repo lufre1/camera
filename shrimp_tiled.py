@@ -53,6 +53,9 @@ IMGSZ = 416              # inference resolution per tile (2026-09-28: 512 -> 416
                           # faster (1.36 s vs 1.63 s/pass) AND higher F1 (0.808 vs
                           # 0.757, P 0.784 R 0.833) than 6x1@512; fewer tiles all
                           # dropped recall, so 6 tiles are kept for coverage)
+TRIM = 0.0               # fraction of the frame cut from EACH edge before ROI +
+                          # tiling (2026-10-19: the 4-tile profile trims 10% per
+                          # side to cut pixels; 0.0 = no trim, all legacy models)
 CONF = 0.25              # confidence threshold (stopgap 2026-09-27: 0.10 -> 0.25;
                           # conf-sweep: 0.25 best F1 0.491, P 0.722, FP 13->5;
                           # the static-FP gate + registry keeps the weaker
@@ -143,6 +146,13 @@ CONF_SHRIMP = 0.5   # per-class minimum for shrimp (class 0); overrides the size
 # writes the active profile onto the module globals above, so detect_tiled /
 # update / _tiles / _conf_for work unchanged. The module-global defaults above
 # are the 416px profile (the forward path); eval/CLI/pack default to it.
+#
+# Dedicated inference (2026-10-19): every fine-tuned tiled model ships
+# inference tailored to its training layout. Models whose geometry differs
+# from the generic path (e.g. the 4-tile profile's edge trim) get a named
+# detect function registered in DETECT_BY_MODEL; detect_for() dispatches to
+# it. The stateful live path (update()) applies the same profile (incl. TRIM)
+# via set_config(). Legacy models keep the generic detect_tiled() path.
 MODEL_CONFIGS = {
     # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 (true to its training).
     "shrimp_red_n.pt": dict(
@@ -174,6 +184,20 @@ MODEL_CONFIGS = {
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         MOTION_GATE_TINY_MAX=40,
     ),
+    # 4-tile model (2026-10-19): 2x2 grid over the frame trimmed 10% on all
+    # four sides (center 80% = 2048x1152 at 2560x1440), tiles 1024x576 native
+    # @ IMGSZ 512. Trained from a FRESH yolo11n.pt (kernel
+    # lufre1/shrimp-yolo-finetune-4tile) on in-domain crops at this exact tile
+    # scale + the Roboflow shrimp pool. Dedicated inference:
+    # detect_snail_4tile() (see DETECT_BY_MODEL).
+    "shrimp_snail_4tile.pt": dict(
+        ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
+        TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=512,
+        TRIM=0.10,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        CONF_SHRIMP=0.5,
+        MOTION_GATE_TINY_MAX=40,
+    ),
 }
 DEFAULT_MODEL_CONFIG = "shrimp_red_416.pt"
 
@@ -185,7 +209,7 @@ def set_config(model_name):
     warning, so a new model file never silently runs with a stale layout.
     """
     global ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP, IMGSZ
-    global CONF_BY_SIZE, CONF_MIN, MOTION_GATE_TINY_MAX
+    global CONF_BY_SIZE, CONF_MIN, MOTION_GATE_TINY_MAX, TRIM, CONF_SHRIMP
     profile = MODEL_CONFIGS.get(model_name)
     if profile is None:
         profile = MODEL_CONFIGS[DEFAULT_MODEL_CONFIG]
@@ -200,6 +224,38 @@ def set_config(model_name):
     CONF_BY_SIZE = profile["CONF_BY_SIZE"]
     CONF_MIN = min(c for _, c in CONF_BY_SIZE)
     MOTION_GATE_TINY_MAX = profile["MOTION_GATE_TINY_MAX"]
+    TRIM = profile.get("TRIM", 0.0)
+    CONF_SHRIMP = profile.get("CONF_SHRIMP", CONF_SHRIMP)
+
+
+def _roi_rect(W, H, roi_tl=None, roi_br=None, trim=None):
+    """Full-frame pixel rect (x0, y0, x1, y1) of the detection region.
+
+    The TRIM fraction is cut from each edge of the full frame first, then the
+    ROI fractions are applied within the trimmed frame. Defaults to the module
+    globals (the active profile)."""
+    if roi_tl is None:
+        roi_tl = ROI_TL
+    if roi_br is None:
+        roi_br = ROI_BR
+    if trim is None:
+        trim = TRIM
+    tx0, ty0 = int(W * trim), int(H * trim)
+    tx1, ty1 = W - tx0, H - ty0
+    return (tx0 + int((tx1 - tx0) * roi_tl[0]),
+            ty0 + int((ty1 - ty0) * roi_tl[1]),
+            tx0 + int((tx1 - tx0) * roi_br[0]),
+            ty0 + int((ty1 - ty0) * roi_br[1]))
+
+
+def effective_roi_frame():
+    """Detectable region as frame fractions (l, t, r, b): the active profile's
+    trim applied first, then its ROI within the trimmed frame. Eval uses this
+    to exclude GT boxes that are structurally undetectable (outside the region
+    the tiler ever sees)."""
+    t = TRIM
+    return (t + (1 - 2 * t) * ROI_TL[0], t + (1 - 2 * t) * ROI_TL[1],
+            t + (1 - 2 * t) * ROI_BR[0], t + (1 - 2 * t) * ROI_BR[1])
 
 
 def _tiles(w, h, cols, rows, overlap):
@@ -229,8 +285,7 @@ def focus_tile_indices(W, H, track_boxes, pad_frac=0.5):
     """
     if not track_boxes:
         return None
-    x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
-    x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
+    x0, y0, x1, y1 = _roi_rect(W, H)
     rw, rh = x1 - x0, y1 - y0
     tw, th = rw / TILE_COLS, rh / TILE_ROWS
     tiles = _tiles(rw, rh, TILE_COLS, TILE_ROWS, TILE_OVERLAP)
@@ -246,18 +301,30 @@ def focus_tile_indices(W, H, track_boxes, pad_frac=0.5):
     return idx or None
 
 
-def _conf_for(min_side):
+def _conf_for_size(min_side, conf_by_size):
     """Effective confidence threshold for a box of the given min-side (px)."""
-    for max_side, conf in CONF_BY_SIZE:
+    for max_side, conf in conf_by_size:
         if min_side < max_side:
             return conf
     return CONF
 
 
-def _finalize_dets(dets, rw, rh):
+def _conf_for(min_side):
+    return _conf_for_size(min_side, CONF_BY_SIZE)
+
+
+def _finalize_dets(dets, rw, rh, conf_by_size=None, conf_shrimp=None):
     """Apply the post-inference filters (max-area, conf ladder, cross-tile NMS)
     to a merged detection list. Shared by detect_tiled() and its incremental
-    on_tile callback so partial and final results use identical filtering."""
+    on_tile callback so partial and final results use identical filtering.
+
+    conf_by_size / conf_shrimp default to the module globals (the active
+    profile); the dedicated per-model inference passes its own profile's."""
+    if conf_by_size is None:
+        conf_by_size = CONF_BY_SIZE
+    if conf_shrimp is None:
+        conf_shrimp = CONF_SHRIMP
+    conf_min = min(c for _, c in conf_by_size)
     if not dets:
         return []
     # Drop implausibly large boxes (the "covers the whole tank" false positive).
@@ -267,8 +334,10 @@ def _finalize_dets(dets, rw, rh):
         return []
     # Per-size confidence ladder: keep a box only if its conf clears the
     # threshold for its size (tiny boxes get a lower bar, big boxes keep CONF).
-    dets = [d for d in dets if d[0] >= (CONF_SHRIMP if d[1] == 0
-                                      else _conf_for(min(d[5] - d[3], d[4] - d[2])))]
+    dets = [d for d in dets if d[0] >= (conf_shrimp if d[1] == 0
+                                       else _conf_for_size(
+                                           min(d[5] - d[3], d[4] - d[2]),
+                                           conf_by_size))]
     if not dets:
         return []
     # NMS across overlapping tiles.
@@ -276,50 +345,99 @@ def _finalize_dets(dets, rw, rh):
     scores = [d[0] for d in dets]
     keep = cv2.dnn.NMSBoxes(
         [[int(b[0]), int(b[1]), int(b[2] - b[0]), int(b[3] - b[1])] for b in boxes],
-        scores, CONF_MIN, IOU)
+        scores, conf_min, IOU)
     keep = list(np.asarray(keep).reshape(-1))
     return [dets[i] for i in keep]
 
 
-def detect_tiled(model, img, on_tile=None, tile_indices=None):
-    """Run tiled detection; return list of [conf, cls, x1, y1, x2, y2] in full-frame pixels.
+def _profile_from_globals():
+    """The active profile (module globals) as a profile dict for _run_tiled."""
+    return dict(ROI_TL=ROI_TL, ROI_BR=ROI_BR, TILE_COLS=TILE_COLS,
+                TILE_ROWS=TILE_ROWS, TILE_OVERLAP=TILE_OVERLAP, IMGSZ=IMGSZ,
+                TRIM=TRIM, CONF_BY_SIZE=CONF_BY_SIZE, CONF_SHRIMP=CONF_SHRIMP)
 
-    Tiles are inferred one at a time (per-tile model() calls). Batching all tiles
-    into a single call was benchmarked on the Pi 5 CPU and is ~1.2x SLOWER
-    (1464ms vs 1219ms/pass), so per-tile is kept for speed.
 
-    on_tile (optional): callback invoked after each tile's detections are merged
-    into the running list, with the current filtered dets (a fresh list). Used by
-    the live worker to publish partial boxes before the full pass completes.
+def _run_tiled(model, img, prof, on_tile=None, tile_indices=None):
+    """Tiled inference core. prof is a tiling profile dict (see MODEL_CONFIGS):
+    TRIM is cut from each frame edge first, then the ROI within the trimmed
+    frame, then the tile grid. Returns [conf, cls, x1, y1, x2, y2] in
+    full-frame pixels.
 
-    tile_indices (optional): subset of tile positions (indexes into the full
-    _tiles() list) to infer; None runs every tile. The live worker passes the
-    tiles around active tracks (focus_tile_indices) for a faster focused pass.
+    Tiles are inferred one at a time (per-tile model() calls). Batching all
+    tiles into a single call was benchmarked on the Pi 5 CPU and is ~1.2x
+    SLOWER (1464ms vs 1219ms/pass), so per-tile is kept for speed.
     """
     H, W = img.shape[:2]
-    x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
-    x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
+    x0, y0, x1, y1 = _roi_rect(W, H, prof["ROI_TL"], prof["ROI_BR"], prof["TRIM"])
     roi = img[y0:y1, x0:x1]
     rh, rw = roi.shape[:2]
-    all_tiles = _tiles(rw, rh, TILE_COLS, TILE_ROWS, TILE_OVERLAP)
+    all_tiles = _tiles(rw, rh, prof["TILE_COLS"], prof["TILE_ROWS"],
+                       prof["TILE_OVERLAP"])
     if tile_indices is not None:
         all_tiles = [all_tiles[i] for i in sorted(tile_indices)]
+    conf_min = min(c for _, c in prof["CONF_BY_SIZE"])
     dets = []
     for tx0, ty0, tx1, ty1 in all_tiles:
         tile = roi[ty0:ty1, tx0:tx1]
-        r = model(tile, imgsz=IMGSZ, conf=CONF_MIN, verbose=False)[0]
+        r = model(tile, imgsz=prof["IMGSZ"], conf=conf_min, verbose=False)[0]
         if r.boxes is not None:
             for b in r.boxes:
                 bx1, by1, bx2, by2 = (float(v) for v in b.xyxy[0].tolist())
                 c = float(b.conf[0])
                 cls = int(b.cls[0])
-                if c < CONF_MIN:
+                if c < conf_min:
                     continue
                 dets.append([c, cls, bx1 + tx0 + x0, by1 + ty0 + y0,
                              bx2 + tx0 + x0, by2 + ty0 + y0])
         if on_tile is not None:
-            on_tile(_finalize_dets(dets, rw, rh))
-    return _finalize_dets(dets, rw, rh)
+            on_tile(_finalize_dets(dets, rw, rh, prof["CONF_BY_SIZE"],
+                                   prof["CONF_SHRIMP"]))
+    return _finalize_dets(dets, rw, rh, prof["CONF_BY_SIZE"], prof["CONF_SHRIMP"])
+
+
+def detect_tiled(model, img, on_tile=None, tile_indices=None):
+    """Run tiled detection at the ACTIVE profile (module globals set by
+    set_config); return list of [conf, cls, x1, y1, x2, y2] in full-frame
+    pixels.
+
+    on_tile (optional): callback invoked after each tile's detections are
+    merged into the running list, with the current filtered dets (a fresh
+    list). Used by the live worker to publish partial boxes before the full
+    pass completes.
+
+    tile_indices (optional): subset of tile positions (indexes into the full
+    _tiles() list) to infer; None runs every tile. The live worker passes the
+    tiles around active tracks (focus_tile_indices) for a faster focused pass.
+    """
+    return _run_tiled(model, img, _profile_from_globals(),
+                      on_tile=on_tile, tile_indices=tile_indices)
+
+
+def detect_snail_4tile(model, img, on_tile=None, tile_indices=None):
+    """Dedicated inference for shrimp_snail_4tile.pt: the frame trimmed 10% on
+    all four sides, a 2x2 grid over the trimmed frame, IMGSZ 512, and that
+    model's own conf ladder. Self-contained: always runs at this model's
+    training layout regardless of the active module-global profile."""
+    return _run_tiled(model, img, MODEL_CONFIGS["shrimp_snail_4tile.pt"],
+                      on_tile=on_tile, tile_indices=tile_indices)
+
+
+# Dedicated per-model inference registry (2026-10-19): every fine-tuned tiled
+# model ships inference tailored to its training layout. Models with an entry
+# here are run through it by detect_for(); models without one use the generic
+# detect_tiled() at their set_config() profile.
+DETECT_BY_MODEL = {
+    "shrimp_snail_4tile.pt": detect_snail_4tile,
+}
+
+
+def detect_for(model_name, model, img, on_tile=None, tile_indices=None):
+    """Stateless detection dispatched to the model's dedicated inference
+    (DETECT_BY_MODEL) when it has one, else the generic active-profile path."""
+    fn = DETECT_BY_MODEL.get(model_name)
+    if fn is None:
+        return detect_tiled(model, img, on_tile=on_tile, tile_indices=tile_indices)
+    return fn(model, img, on_tile=on_tile, tile_indices=tile_indices)
 
 
 # ---------- Phase 1.1: stateful gated detector (live stream only) ----------
@@ -382,8 +500,7 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None)
     partial dets after each tile so the live worker can publish early boxes.
     """
     H, W = img.shape[:2]
-    x0, y0 = int(W * ROI_TL[0]), int(H * ROI_TL[1])
-    x1, y1 = int(W * ROI_BR[0]), int(H * ROI_BR[1])
+    x0, y0, x1, y1 = _roi_rect(W, H)
     d = BG_DOWNSCALE
 
     # Session-start warm-up: skip the motion gate for the first few passes so a

@@ -39,10 +39,32 @@ detection.
   user chose to bypass it. `shrimp_weights_416/best.pt` is the 1-class BASE
   weights (copy of `shrimp_red_416.pt`), NOT 2-class output. Switching to it
   fails.
+- `shrimp_snail_4tile.pt` — 2-class (0=red_shrimp, 1=snail), **2x2 @ 512 over
+  the frame trimmed 10% on all four sides** (tiles 1024x576 native), trained
+  from a FRESH `yolo11n.pt` (kernel `lufre1/shrimp-yolo-finetune-4tile`,
+  dataset `lufre1/shrimp-in-domain-shrimp-snail-4tile`). Dedicated inference
+  `detect_snail_4tile()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
+  Trained + deployed 2026-10-19 (val mAP50 0.860; held-out class-0 F1 0.847,
+  best 2-class; ~0.9s/pass vs ~2s for the 8x2 models). Selectable in the UI,
+  not the default. The snail class fires many boxes (eval GT is sparse); the
+  live path publishes class 0 only.
 - `set_config(model_name)` applies a profile to module globals; unknown names
   fall back to the default with a warning. `SHRIMP_MODELS` = registry keys.
 - Adding a model: registry entry + `switch_model()` allowed list + dropdown
   `<option>` in `optimized_stream.py` (see `add-model-to-dashboard` skill).
+
+## Dedicated inference convention (2026-10-19)
+
+Every fine-tuned tiled model ships inference tailored to its training layout.
+A model whose geometry differs from the generic path (e.g. the 4-tile model's
+edge trim) gets a named detect function registered in
+`shrimp_tiled.DETECT_BY_MODEL`; `detect_for(name, model, img)` dispatches to
+it (eval/mining/CLI use `detect_for`). The stateful live path (`update()`,
+`focus_tile_indices`) applies the same profile — including the new `TRIM`
+field (fraction cut from each frame edge before ROI+tiling) — via
+`set_config()`. `effective_roi_frame()` returns the detectable region as frame
+fractions (trim∘ROI) for eval GT exclusion. Legacy models keep the generic
+`detect_tiled()` path (TRIM=0).
 
 ## Dataset: 2-class random crops
 

@@ -17,6 +17,12 @@ service restarted.
    `ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP, IMGSZ, CONF_BY_SIZE,
    MOTION_GATE_TINY_MAX`.
    (Models trained with the 416 packer: 8x2 @ IMGSZ 416.)
+   If the model's geometry differs from the generic path (e.g. an edge trim),
+   also add the `TRIM` field (fraction cut from each frame edge before
+   ROI+tiling) and a dedicated detect function registered in
+   `shrimp_tiled.DETECT_BY_MODEL` (see the "Dedicated inference convention"
+   in AGENTS.md). `detect_for()` dispatches to it; eval/mining/CLI use
+   `detect_for`.
 2. `optimized_stream.py` `switch_model()` (near line 1661) — add the filename
    to the hardcoded allowed list.
 3. `optimized_stream.py` (near lines 463-467) — add an

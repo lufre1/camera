@@ -52,9 +52,10 @@ KAGGLE = "/home/pi/cam/bin/kaggle"
 
 # Random-crop sampler (2026-10-02): instead of a fixed grid, training crops are
 # sampled randomly at the same native size as the live tiler's tiles, so
-# train/infer scale matches (AGENTS.md contract). CROP_W/H are the grid tile
-# dimensions for the active model config (8x2 @416 over ROI y=[0.30,1.0] ->
-# 320x504 native ROI px), resized to TARGET for the network.
+# train/infer scale matches (AGENTS.md contract). Crop size is the grid tile
+# dimensions for the active model config (e.g. 8x2 @416 over ROI y=[0.30,1.0]
+# -> 320x504 native ROI px; 2x2 @512 over the 10%-trimmed frame -> 1024x576),
+# resized to TARGET for the network.
 CROPS_PER_FRAME = 8          # random crops sampled per labeled frame
 POSITIVE_P = 0.90            # probability a sampled crop is anchored on a shrimp
                              # (the remaining 0.10 are empty background crops)
@@ -64,10 +65,11 @@ CROP_JITTER = 0.15           # fraction of crop size to jitter a positive crop
 
 def _crop_size():
     """Native (ROI-px) crop size = the live tiler's grid tile size for the
-    active model config, so training crops match inference tile scale."""
+    active model config, so training crops match inference tile scale.
+    _roi_rect applies the profile's TRIM first, then the ROI, exactly as the
+    live tiler does."""
     H, W = 1440, 2560  # stream resolution (matches optimized_stream STREAM_H/W)
-    x0, y0 = int(W * shrimp_tiled.ROI_TL[0]), int(H * shrimp_tiled.ROI_TL[1])
-    x1, y1 = int(W * shrimp_tiled.ROI_BR[0]), int(H * shrimp_tiled.ROI_BR[1])
+    x0, y0, x1, y1 = shrimp_tiled._roi_rect(W, H)
     rw, rh = x1 - x0, y1 - y0
     return rw // shrimp_tiled.TILE_COLS, rh // shrimp_tiled.TILE_ROWS
 
@@ -195,8 +197,9 @@ def _sample_crops(img, label_path, rng):
     class id is preserved from the source label (0=shrimp, 1=snail).
     """
     H, W = img.shape[:2]
-    x0, y0 = int(W * shrimp_tiled.ROI_TL[0]), int(H * shrimp_tiled.ROI_TL[1])
-    x1, y1 = int(W * shrimp_tiled.ROI_BR[0]), int(H * shrimp_tiled.ROI_BR[1])
+    # Same region the live tiler sees: profile TRIM first, then ROI
+    # (shrimp_tiled._roi_rect), so crops match inference exactly.
+    x0, y0, x1, y1 = shrimp_tiled._roi_rect(W, H)
     roi = img[y0:y1, x0:x1]
     rh, rw = roi.shape[:2]
     cw, ch = _crop_size()

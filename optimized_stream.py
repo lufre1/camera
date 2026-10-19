@@ -566,6 +566,7 @@ HTML_PAGE = """
                     <option value="shrimp_red_n.pt">Shrimp (Red/Dwarf, Fine-tuned)</option>
                     <option value="shrimp_red_416.pt" selected>Shrimp 416px (Fine-tuned, random crops)</option>
                     <option value="shrimp_snail_416.pt">Shrimp+Snail 416px (2-class, snail contrast)</option>
+                    <option value="shrimp_snail_4tile.pt">Shrimp+Snail 4-tile 512px (2x2, trimmed, from nano)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
@@ -1830,7 +1831,7 @@ def switch_model():
 
     if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
                           "shrimp_red_n.pt", "shrimp_red_416.pt",
-                          "shrimp_snail_416.pt"]:
+                          "shrimp_snail_416.pt", "shrimp_snail_4tile.pt"]:
         if not os.path.isfile(new_model_name):
             return jsonify({"status": "error",
                             "message": f"model file not found on disk: {new_model_name}"}), 400

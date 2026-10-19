@@ -122,10 +122,10 @@ def main() -> int:
         shrimp_tiled.ROI_TL = (l, t)
         shrimp_tiled.ROI_BR = (r, b)
 
-    # The live tiler only ever sees the ROI, so GT boxes centered outside it
-    # are structurally undetectable and are excluded from the FN count.
-    roi = (shrimp_tiled.ROI_TL[0], shrimp_tiled.ROI_TL[1],
-           shrimp_tiled.ROI_BR[0], shrimp_tiled.ROI_BR[1])
+    # The live tiler only ever sees the effective region (profile TRIM + ROI),
+    # so GT boxes centered outside it are structurally undetectable and are
+    # excluded from the FN count.
+    roi = shrimp_tiled.effective_roi_frame()
 
     model = YOLO(args.model)
     files = sorted(glob.glob(os.path.join(args.images, "*.jpg"))
@@ -145,7 +145,9 @@ def main() -> int:
             continue
         H, W = img.shape[:2]
         stem = os.path.splitext(os.path.basename(p))[0]
-        dets = shrimp_tiled.detect_tiled(model, img)
+        # Dispatch to the model's dedicated inference when it has one
+        # (DETECT_BY_MODEL); legacy models run the generic active-profile path.
+        dets = shrimp_tiled.detect_for(args.model, model, img)
         all_gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H)
         gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H, roi=roi)
         tot_excl += len(all_gts) - len(gts)
