@@ -127,6 +127,11 @@ def _maybe_collect(img):
     if now - _last_collect_ts < COLLECT_INTERVAL_S:
         return
     try:
+        # Same near-black gate as /capture and /api/label/capture: a dark tank
+        # (lights off / covered lens) yields useless frames that pollute the
+        # label queue and get packed as background crops.
+        if float(img.mean()) < 100.0:
+            return
         os.makedirs(COLLECT_DIR, exist_ok=True)
         name = time.strftime("capture_%Y-%m-%d_%H-%M-%S.jpg")
         if cv2.imwrite(os.path.join(COLLECT_DIR, name), img):
