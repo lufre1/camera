@@ -154,11 +154,24 @@ CONF_SHRIMP = 0.5   # per-class minimum for shrimp (class 0); overrides the size
 # it. The stateful live path (update()) applies the same profile (incl. TRIM)
 # via set_config(). Legacy models keep the generic detect_tiled() path.
 MODEL_CONFIGS = {
-    # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 (true to its training).
+    # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 over the bottom-40% ROI
+    # (true to its training). 2026-10-25: restored from the 6x2/ROI-0.30
+    # config it had drifted to when the ROI was widened — the model was never
+    # retrained at that layout.
     "shrimp_red_n.pt": dict(
-        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
-        TILE_COLS=6, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=512,
+        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
+        TILE_COLS=6, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=512,
         CONF_BY_SIZE=[(40, 0.22), (float("inf"), 0.25)],
+        MOTION_GATE_TINY_MAX=40,
+    ),
+    # Superseded 8x1 model (2026-09-29, v4): trained at 8x1 @ IMGSZ 416 over
+    # the bottom-40% ROI, 25% overlap. Replaced by shrimp_red_416.pt (8x2).
+    # Registry entry restored 2026-10-25 so eval runs it at its true layout
+    # (it was dropped when 8x2 became the default). Not a live-UI option.
+    "shrimp_red_8x1.pt": dict(
+        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
+        TILE_COLS=8, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=416,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         MOTION_GATE_TINY_MAX=40,
     ),
     # 416px model: trained on random crops at the 8x2 tile scale @ IMGSZ 416

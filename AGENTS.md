@@ -30,7 +30,11 @@ matching one instead of re-deriving steps: `kaggle-pack-push-dataset`,
 Running a model at a layout/resolution it wasn't trained at silently degrades
 detection.
 
-- `shrimp_red_n.pt` — legacy, 6x2 @ 512
+- `shrimp_red_n.pt` — legacy, 6x1 @ 512 (bottom-40% ROI; restored to its true
+  training layout 2026-10-25 — it had drifted to 6x2/ROI-0.30 when the ROI was
+  widened, without a retrain)
+- `shrimp_red_8x1.pt` — superseded 8x1 @ 416 (bottom-40% ROI). Registry entry
+  for eval only; not a live-UI option.
 - `shrimp_red_416.pt` — **default**, 8x2 @ 416
 - `shrimp_snail_416.pt` — 2-class (0=red_shrimp, 1=snail), 8x2 @ 416. Snail is
   a training-time contrast class; the live path publishes class 0 only.

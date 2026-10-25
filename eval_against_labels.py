@@ -104,6 +104,13 @@ def main() -> int:
     ap.add_argument("--roi", type=float, nargs=4,
                     metavar=("L", "T", "R", "B"), default=None,
                     help="override ROI as fractions of frame (left top right bottom)")
+    ap.add_argument("--restrict-roi", type=float, nargs=4,
+                    metavar=("L", "T", "R", "B"), default=None,
+                    help="evaluate ONLY within this frame-fraction region: GT "
+                         "boxes and detections centered outside it are ignored "
+                         "(unlike --roi, it does NOT change the model's tiling). "
+                         "Use the same region for every model for a fair "
+                         "apples-to-apples comparison.")
     ap.add_argument("--bucket", action="store_true",
                     help="also bucket false negatives by (tile column, box size) "
                          "to show where misses concentrate")
@@ -126,6 +133,13 @@ def main() -> int:
     # so GT boxes centered outside it are structurally undetectable and are
     # excluded from the FN count.
     roi = shrimp_tiled.effective_roi_frame()
+    # --restrict-roi: judge every model on the SAME region (fair comparison).
+    # It overrides the GT-exclusion region AND filters detections to it, but
+    # leaves the model's tiling untouched (each model still tiles at its own
+    # true layout).
+    restrict = tuple(args.restrict_roi) if args.restrict_roi is not None else None
+    if restrict is not None:
+        roi = restrict
 
     model = YOLO(args.model)
     files = sorted(glob.glob(os.path.join(args.images, "*.jpg"))
@@ -148,6 +162,14 @@ def main() -> int:
         # Dispatch to the model's dedicated inference when it has one
         # (DETECT_BY_MODEL); legacy models run the generic active-profile path.
         dets = shrimp_tiled.detect_for(args.model, model, img)
+        if restrict is not None:
+            # Drop dets centered outside the common region so they neither
+            # match GT nor count as FP (the model may still tile there).
+            l, t, r, b = restrict
+            rx0, ry0, rx1, ry1 = l * W, t * H, r * W, b * H
+            dets = [d for d in dets
+                    if rx0 <= (d[2] + d[4]) / 2 < rx1
+                    and ry0 <= (d[3] + d[5]) / 2 < ry1]
         all_gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H)
         gts = load_gt(os.path.join(args.labels, stem + ".txt"), W, H, roi=roi)
         tot_excl += len(all_gts) - len(gts)
