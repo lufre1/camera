@@ -138,6 +138,12 @@ CONF_BY_SIZE = [             # (min_side_max, conf): for boxes with min-side < m
 ]
 CONF_MIN = min(c for _, c in CONF_BY_SIZE)   # lowest threshold used at inference
 CONF_SHRIMP = 0.5   # per-class minimum for shrimp (class 0); overrides the size ladder
+CONF_SNAIL = 0.25   # per-class threshold for snail (class 1); single value (2026-10-26:
+                    # replaces the size ladder for class 1 so the live snail slider has a
+                    # single tunable value; 1-class models never emit class 1, so unused)
+CLASSES = 1         # number of classes the active model emits (1=shrimp only, 2=+snail)
+CONF_OVERRIDE = None        # user-set class-0 (shrimp) threshold; None = use profile CONF_SHRIMP
+SNAIL_CONF_OVERRIDE = None  # user-set class-1 (snail) threshold; None = use profile CONF_SNAIL
 
 # ---------- Phase 1.3: per-model tiling config (2026-09-29) ----------
 # Each shrimp model is trained on a specific tiling layout + resolution, and
@@ -195,6 +201,7 @@ MODEL_CONFIGS = {
         ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
         TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        CLASSES=2, CONF_SNAIL=0.25,
         MOTION_GATE_TINY_MAX=40,
     ),
     # 4-tile model (2026-10-19): 2x2 grid over the frame trimmed 10% on all
@@ -209,6 +216,7 @@ MODEL_CONFIGS = {
         TRIM=0.10,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         CONF_SHRIMP=0.5,
+        CLASSES=2, CONF_SNAIL=0.25,
         MOTION_GATE_TINY_MAX=40,
     ),
     # 4-tile v2 (2026-10-25): same 2x2 grid but the edge trim cut from 10% to
@@ -224,6 +232,7 @@ MODEL_CONFIGS = {
         TRIM=0.05,
         CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
         CONF_SHRIMP=0.5,
+        CLASSES=2, CONF_SNAIL=0.25,
         MOTION_GATE_TINY_MAX=40,
     ),
 }
@@ -238,6 +247,7 @@ def set_config(model_name):
     """
     global ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP, IMGSZ
     global CONF_BY_SIZE, CONF_MIN, MOTION_GATE_TINY_MAX, TRIM, CONF_SHRIMP
+    global CLASSES, CONF_SNAIL
     profile = MODEL_CONFIGS.get(model_name)
     if profile is None:
         profile = MODEL_CONFIGS[DEFAULT_MODEL_CONFIG]
@@ -254,6 +264,35 @@ def set_config(model_name):
     MOTION_GATE_TINY_MAX = profile["MOTION_GATE_TINY_MAX"]
     TRIM = profile.get("TRIM", 0.0)
     CONF_SHRIMP = profile.get("CONF_SHRIMP", CONF_SHRIMP)
+    CLASSES = profile.get("CLASSES", 1)
+    CONF_SNAIL = profile.get("CONF_SNAIL", CONF_SNAIL)
+
+
+def set_conf_override(value):
+    """Set the user's class-0 (shrimp) confidence threshold. None = use the
+    active profile's CONF_SHRIMP. Independent of set_config(), so it survives
+    the worker's per-pass set_config() call."""
+    global CONF_OVERRIDE
+    CONF_OVERRIDE = value
+
+
+def set_snail_conf_override(value):
+    """Set the user's class-1 (snail) confidence threshold. None = use the
+    active profile's CONF_SNAIL."""
+    global SNAIL_CONF_OVERRIDE
+    SNAIL_CONF_OVERRIDE = value
+
+
+def active_conf_shrimp():
+    """Effective class-0 threshold: user override if set, else the active
+    profile's CONF_SHRIMP."""
+    return CONF_OVERRIDE if CONF_OVERRIDE is not None else CONF_SHRIMP
+
+
+def active_conf_snail():
+    """Effective class-1 threshold: user override if set, else the active
+    profile's CONF_SNAIL."""
+    return SNAIL_CONF_OVERRIDE if SNAIL_CONF_OVERRIDE is not None else CONF_SNAIL
 
 
 def _roi_rect(W, H, roi_tl=None, roi_br=None, trim=None):
@@ -341,18 +380,19 @@ def _conf_for(min_side):
     return _conf_for_size(min_side, CONF_BY_SIZE)
 
 
-def _finalize_dets(dets, rw, rh, conf_by_size=None, conf_shrimp=None):
-    """Apply the post-inference filters (max-area, conf ladder, cross-tile NMS)
+def _finalize_dets(dets, rw, rh, conf_shrimp=None, conf_snail=None):
+    """Apply the post-inference filters (max-area, per-class conf, cross-tile NMS)
     to a merged detection list. Shared by detect_tiled() and its incremental
     on_tile callback so partial and final results use identical filtering.
 
-    conf_by_size / conf_shrimp default to the module globals (the active
-    profile); the dedicated per-model inference passes its own profile's."""
-    if conf_by_size is None:
-        conf_by_size = CONF_BY_SIZE
+    conf_shrimp / conf_snail are the per-class thresholds (class 0 / class 1);
+    they default to the active (override-aware) globals. The dedicated
+    per-model inference passes its own profile's values."""
     if conf_shrimp is None:
-        conf_shrimp = CONF_SHRIMP
-    conf_min = min(c for _, c in conf_by_size)
+        conf_shrimp = active_conf_shrimp()
+    if conf_snail is None:
+        conf_snail = active_conf_snail()
+    conf_min = min(conf_shrimp, conf_snail)
     if not dets:
         return []
     # Drop implausibly large boxes (the "covers the whole tank" false positive).
@@ -360,12 +400,9 @@ def _finalize_dets(dets, rw, rh, conf_by_size=None, conf_shrimp=None):
     dets = [d for d in dets if (d[5] - d[3]) * (d[4] - d[2]) <= MAX_BOX_FRAC * roi_area]
     if not dets:
         return []
-    # Per-size confidence ladder: keep a box only if its conf clears the
-    # threshold for its size (tiny boxes get a lower bar, big boxes keep CONF).
-    dets = [d for d in dets if d[0] >= (conf_shrimp if d[1] == 0
-                                       else _conf_for_size(
-                                           min(d[5] - d[3], d[4] - d[2]),
-                                           conf_by_size))]
+    # Per-class confidence: keep a box only if its conf clears its class's
+    # threshold (shrimp = conf_shrimp, snail = conf_snail).
+    dets = [d for d in dets if d[0] >= (conf_shrimp if d[1] == 0 else conf_snail)]
     if not dets:
         return []
     # NMS across overlapping tiles.
@@ -379,10 +416,15 @@ def _finalize_dets(dets, rw, rh, conf_by_size=None, conf_shrimp=None):
 
 
 def _profile_from_globals():
-    """The active profile (module globals) as a profile dict for _run_tiled."""
+    """The active profile (module globals) as a profile dict for _run_tiled.
+
+    CONF_SHRIMP / CONF_SNAIL are the EFFECTIVE (user-override-aware) thresholds,
+    so the live path honors the dashboard sliders."""
     return dict(ROI_TL=ROI_TL, ROI_BR=ROI_BR, TILE_COLS=TILE_COLS,
                 TILE_ROWS=TILE_ROWS, TILE_OVERLAP=TILE_OVERLAP, IMGSZ=IMGSZ,
-                TRIM=TRIM, CONF_BY_SIZE=CONF_BY_SIZE, CONF_SHRIMP=CONF_SHRIMP)
+                TRIM=TRIM, CONF_BY_SIZE=CONF_BY_SIZE,
+                CONF_SHRIMP=active_conf_shrimp(), CONF_SNAIL=active_conf_snail(),
+                CLASSES=CLASSES)
 
 
 def _run_tiled(model, img, prof, on_tile=None, tile_indices=None):
@@ -403,7 +445,13 @@ def _run_tiled(model, img, prof, on_tile=None, tile_indices=None):
                        prof["TILE_OVERLAP"])
     if tile_indices is not None:
         all_tiles = [all_tiles[i] for i in sorted(tile_indices)]
-    conf_min = min(c for _, c in prof["CONF_BY_SIZE"])
+    # Pre-filter threshold for the model() call: must be <= every threshold the
+    # finalize step will apply, so we never pre-drop a box we'd keep. For a
+    # 2-class model that's min(shrimp, snail); a 1-class model only emits class 0.
+    if prof.get("CLASSES", 1) >= 2:
+        conf_min = min(prof["CONF_SHRIMP"], prof.get("CONF_SNAIL", prof["CONF_SHRIMP"]))
+    else:
+        conf_min = prof["CONF_SHRIMP"]
     dets = []
     for tx0, ty0, tx1, ty1 in all_tiles:
         tile = roi[ty0:ty1, tx0:tx1]
@@ -418,9 +466,9 @@ def _run_tiled(model, img, prof, on_tile=None, tile_indices=None):
                 dets.append([c, cls, bx1 + tx0 + x0, by1 + ty0 + y0,
                              bx2 + tx0 + x0, by2 + ty0 + y0])
         if on_tile is not None:
-            on_tile(_finalize_dets(dets, rw, rh, prof["CONF_BY_SIZE"],
-                                   prof["CONF_SHRIMP"]))
-    return _finalize_dets(dets, rw, rh, prof["CONF_BY_SIZE"], prof["CONF_SHRIMP"])
+            on_tile(_finalize_dets(dets, rw, rh, prof["CONF_SHRIMP"],
+                                   prof.get("CONF_SNAIL")))
+    return _finalize_dets(dets, rw, rh, prof["CONF_SHRIMP"], prof.get("CONF_SNAIL"))
 
 
 def detect_tiled(model, img, on_tile=None, tile_indices=None):
@@ -573,15 +621,15 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None)
         return float(np.median(np.abs(small[sy0:sy1, sx0:sx1]
                                       - bg[sy0:sy1, sx0:sx1])))
 
-    # The live path publishes shrimp (class 0) only. The snail class (1) is a
-    # training-time contrast class; filtering it out here keeps snail boxes out
-    # of the tracker, the static-FP registry, and the UI overlay. detect_tiled()
-    # itself stays all-class so eval/mining can still see snail detections.
+    # The live path publishes shrimp (class 0) always, and snail (class 1) when
+    # the active model is 2-class (CLASSES >= 2). detect_tiled() itself stays
+    # all-class so eval/mining can still see snail detections.
+    two_class = CLASSES >= 2
     def _on_tile(partial):
         if on_tile is not None:
-            on_tile([d for d in partial if d[1] == 0])
+            on_tile([d for d in partial if d[1] == 0 or (two_class and d[1] == 1)])
     dets = detect_tiled(model, img, on_tile=_on_tile, tile_indices=tile_indices)
-    dets = [d for d in dets if d[1] == 0]
+    dets = [d for d in dets if d[1] == 0 or (two_class and d[1] == 1)]
 
     # --- prune registry: expired, or the region is moving again ---
     now = time.time()
@@ -594,34 +642,41 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None)
     max_w = MAX_BOX_W_FRAC * W
     for b in dets:
         c, cls, bx1, by1, bx2, by2 = b
+        is_snail = (cls == 1)
         w, h = bx2 - bx1, by2 - by1
-        m = motion((bx1, by1, bx2, by2))
+        # Snails are real (but static) objects: the motion gate + static-FP
+        # registry exist to reject static tank textures, so they would wrongly
+        # suppress a resting snail (and register it as an FP). Snails are
+        # therefore gated only by their confidence threshold (applied in
+        # _finalize_dets) + the shape filter below. Shrimp keep the full gate.
+        m = 0.0 if is_snail else motion((bx1, by1, bx2, by2))
 
-        # 1) known static location -> suppress instantly
+        # 1) known static location -> suppress instantly (shrimp only)
         #    (unless an active track holds a real shrimp here: a resting shrimp
         #    that was registered before it formed a track must not be suppressed)
-        reg = next((e for e in state["registry"]
-                    if e[4] >= REGISTRY_AFTER and _iou((bx1, by1, bx2, by2), e[:4])
-                    >= REGISTRY_IOU), None)
-        if reg is not None and not _active_track(track_state, (bx1, by1, bx2, by2)):
-            reg[6] = now  # still firing here: keep the entry fresh
-            rejected.append([c, cls, bx1, by1, bx2, by2, m, "registry"])
-            continue
+        if not is_snail:
+            reg = next((e for e in state["registry"]
+                        if e[4] >= REGISTRY_AFTER and _iou((bx1, by1, bx2, by2), e[:4])
+                        >= REGISTRY_IOU), None)
+            if reg is not None and not _active_track(track_state, (bx1, by1, bx2, by2)):
+                reg[6] = now  # still firing here: keep the entry fresh
+                rejected.append([c, cls, bx1, by1, bx2, by2, m, "registry"])
+                continue
 
-        # 2) implausible geometry
+        # 2) implausible geometry (both classes)
         if SHAPE_FILTER and (w / max(h, 1e-6) > MAX_ASPECT
                              or min(w, h) < MIN_BOX_PX or w > max_w):
             rejected.append([c, cls, bx1, by1, bx2, by2, m, "shape"])
             continue
 
-        # 3) static pixels -> reject, and count toward the registry
+        # 3) static pixels -> reject, and count toward the registry (shrimp only)
         #    (skipped during warm-up so a box can show before the bg settles;
         #    tiny boxes are exempt — a resting back-of-tank shrimp has median
         #    motion at the noise floor, indistinguishable from a static FP, but
         #    the dominant static FPs are large strips, not tiny boxes;
         #    an active track = confirmed real shrimp, so it is kept instead of
         #    being gated/registered as a static FP)
-        if (MOTION_GATE and not warmup
+        if (not is_snail and MOTION_GATE and not warmup
                 and min(w, h) >= MOTION_GATE_TINY_MAX and m < MOTION_THRESH
                 and not _active_track(track_state, (bx1, by1, bx2, by2))):
             prev = next((e for e in state["registry"]
@@ -740,7 +795,7 @@ def annotate(img, dets, names=None):
     return out
 
 
-def annotate_boxes(img, boxes, color, label_prefix="", transparent=False, labels=None):
+def annotate_boxes(img, boxes, color, label_prefix="", transparent=False, labels=None, colors=None):
     """Draw a list of [x1, y1, x2, y2] pixel boxes in a given BGR color.
 
     Used for overlay layers (old/new model predictions, ground truth) on the
@@ -751,6 +806,10 @@ def annotate_boxes(img, boxes, color, label_prefix="", transparent=False, labels
     labels (optional): a per-box label string (parallel to boxes) drawn above
     each box, e.g. the prediction score. When given, it takes precedence over
     the shared label_prefix for that box.
+
+    colors (optional): a per-box BGR color (parallel to boxes). When given it
+    overrides `color` for each box, so one call can draw mixed classes in
+    different colors (e.g. shrimp red, snail blue).
     """
     if boxes is None:
         boxes = []
@@ -768,13 +827,14 @@ def annotate_boxes(img, boxes, color, label_prefix="", transparent=False, labels
     thickness = max(2, W // 400)          # 6px at 2560 -> ~2px at 800 display
     font_scale = max(0.6, W / 2000.0)     # 1.28 at 2560
     for i, (x1, y1, x2, y2) in enumerate(boxes):
-        cv2.rectangle(out, (int(x1), int(y1)), (int(x2), int(y2)), color, thickness)
+        col = colors[i] if colors is not None and i < len(colors) else color
+        cv2.rectangle(out, (int(x1), int(y1)), (int(x2), int(y2)), col, thickness)
         if mask is not None:
             cv2.rectangle(mask, (int(x1), int(y1)), (int(x2), int(y2)), 255, thickness)
         label = labels[i] if labels is not None and i < len(labels) else label_prefix
         if label:
             cv2.putText(out, label, (int(x1), max(0, int(y1) - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, thickness)
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, col, thickness)
             if mask is not None:
                 cv2.putText(mask, label, (int(x1), max(0, int(y1) - 8)),
                             cv2.FONT_HERSHEY_SIMPLEX, font_scale, 255, thickness)

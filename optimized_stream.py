@@ -35,6 +35,9 @@ current_model_name = "shrimp_snail_4tile_v2.pt"  # default model (2026-10-26: th
 print(f"Loading initial YOLO model: {current_model_name}...")
 model = None  # YOLO(current_model_name)
 model_lock = Lock()  
+# Initialize the tiling globals to the default model's profile so /api/ai_status
+# reports the correct class count / thresholds before the worker's first pass.
+shrimp_tiled.set_config(current_model_name)
 
 # --- Phase 1: shrimp tiled-detection state (see shrimp_tiled.py) ---
 SHRIMP_MODEL = "shrimp_red_416.pt"
@@ -579,6 +582,18 @@ HTML_PAGE = """
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
             </div>
+            <div style="margin-top:12px;">
+                <strong>Shrimp confidence: </strong>
+                <input type="range" id="shrimp_conf_slider" min="0.05" max="0.95" step="0.05" value="0.50" oninput="onConfInput(0)" style="width:45%; vertical-align:middle;">
+                <span id="shrimp_conf_value" style="font-weight:bold; margin-left:6px;">0.50</span>
+                <button onclick="resetConf(0)" title="Reset to model default" style="padding:4px 10px; margin-left:6px;">&#8634;</button>
+            </div>
+            <div id="snail_conf_row" style="margin-top:12px; display:none;">
+                <strong>Snail confidence: </strong>
+                <input type="range" id="snail_conf_slider" min="0.05" max="0.95" step="0.05" value="0.25" oninput="onConfInput(1)" style="width:45%; vertical-align:middle;">
+                <span id="snail_conf_value" style="font-weight:bold; margin-left:6px;">0.25</span>
+                <button onclick="resetConf(1)" title="Reset to model default" style="padding:4px 10px; margin-left:6px;">&#8634;</button>
+            </div>
             <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
             <a href="/label" class="full-screen-btn" style="background-color:#6f42c1;">🦐 Label Shrimp Dataset</a>
             <a href="/eval" class="full-screen-btn" style="background-color:#17a2b8;">🧪 Eval Split (old/new/GT)</a>
@@ -692,10 +707,55 @@ HTML_PAGE = """
             .then(data => {
                 if (data.status === "success") {
                     statusSpan.innerText = "Loaded " + data.model;
+                    syncConfSliders();
                 } else {
                     statusSpan.innerText = "Error: " + (data.message || "unknown");
                 }
             });
+        }
+
+        function setConfSlider(cls, v) {
+            v = Number(v);
+            const slider = document.getElementById(cls === 0 ? 'shrimp_conf_slider' : 'snail_conf_slider');
+            const label = document.getElementById(cls === 0 ? 'shrimp_conf_value' : 'snail_conf_value');
+            if (slider) slider.value = v;
+            if (label) label.innerText = v.toFixed(2);
+        }
+        let _confTimers = {};
+        function onConfInput(cls) {
+            const slider = document.getElementById(cls === 0 ? 'shrimp_conf_slider' : 'snail_conf_slider');
+            const label = document.getElementById(cls === 0 ? 'shrimp_conf_value' : 'snail_conf_value');
+            const v = parseFloat(slider.value);
+            label.innerText = v.toFixed(2);
+            clearTimeout(_confTimers[cls]);
+            _confTimers[cls] = setTimeout(() => {
+                fetch('/api/det_conf', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ cls: cls, conf: v })
+                }).catch(() => {});
+            }, 300);
+        }
+        async function resetConf(cls) {
+            try {
+                await fetch('/api/det_conf', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ cls: cls, conf: null })
+                });
+                await syncConfSliders();
+            } catch (e) {}
+        }
+        async function syncConfSliders() {
+            try {
+                const a = await (await fetch('/api/ai_status')).json();
+                const c = a.conf || {};
+                if (c.shrimp && c.shrimp.active != null) setConfSlider(0, c.shrimp.active);
+                const snailRow = document.getElementById('snail_conf_row');
+                const twoClass = (a.classes || 1) >= 2;
+                if (snailRow) snailRow.style.display = twoClass ? '' : 'none';
+                if (twoClass && c.snail && c.snail.active != null) setConfSlider(1, c.snail.active);
+            } catch (e) {}
         }
 
         function setBar(id, pct) {
@@ -779,9 +839,13 @@ HTML_PAGE = """
                 document.getElementById('sd_count').innerText = d.count;
                 document.getElementById('sd_last').innerText =
                     d.last_update ? new Date(d.last_update * 1000).toLocaleTimeString() : '–';
+                const cfg = d.config || {};
+                const snailPart = (cfg.classes >= 2)
+                    ? ' / snail ' + cfg.conf_snail_active : '';
                 document.getElementById('sd_cfg').innerText =
-                    'conf ' + d.config.conf + ' / imgsz ' + d.config.imgsz +
-                    ' / tiles ' + d.config.tiles.join('x');
+                    'shrimp ' + (cfg.conf_shrimp_active != null ? cfg.conf_shrimp_active : cfg.conf) +
+                    snailPart + ' / imgsz ' + cfg.imgsz +
+                    ' / tiles ' + cfg.tiles.join('x');
             } catch (e) {
                 // Server temporarily unreachable; next tick retries
             }
@@ -793,6 +857,7 @@ HTML_PAGE = """
             syncAIState(document.getElementById('ai_status'));
             refreshShrimp();
             setInterval(refreshShrimp, 3000);
+            syncConfSliders();
         });
     </script>
 </body>
@@ -1829,7 +1894,44 @@ def ai_status():
     return jsonify({"ai_enabled": ai_enabled,
                     "model": current_model_name,
                     "active": (SHRIMP_TILED_ENABLED and ai_enabled
-                               and current_model_name in SHRIMP_MODELS)})
+                               and current_model_name in SHRIMP_MODELS),
+                    "classes": shrimp_tiled.CLASSES,
+                    "conf": {
+                        "shrimp": {"active": shrimp_tiled.active_conf_shrimp(),
+                                   "override": shrimp_tiled.CONF_OVERRIDE},
+                        "snail": {"active": shrimp_tiled.active_conf_snail(),
+                                  "override": shrimp_tiled.SNAIL_CONF_OVERRIDE,
+                                  "available": shrimp_tiled.CLASSES >= 2},
+                    }})
+
+@app.route('/api/det_conf', methods=['POST'])
+def set_det_conf():
+    """Set (or reset, with conf=null) the user's confidence threshold for a
+    class: cls 0 = shrimp, cls 1 = snail. The override is process-global and
+    applies to whichever model is active; it resets on service restart."""
+    data = request.get_json(silent=True) or {}
+    cls = data.get('cls')
+    conf = data.get('conf')
+    if cls not in (0, 1):
+        return jsonify({"status": "error",
+                        "message": "cls must be 0 (shrimp) or 1 (snail)"}), 400
+    setter = (shrimp_tiled.set_conf_override if cls == 0
+              else shrimp_tiled.set_snail_conf_override)
+    if conf is None:
+        setter(None)
+    else:
+        try:
+            conf = float(conf)
+        except (TypeError, ValueError):
+            return jsonify({"status": "error",
+                            "message": "conf must be a number or null"}), 400
+        if not (0.05 <= conf <= 0.95):
+            return jsonify({"status": "error",
+                            "message": "conf out of range (0.05-0.95)"}), 400
+        setter(conf)
+    active = (shrimp_tiled.active_conf_shrimp() if cls == 0
+              else shrimp_tiled.active_conf_snail())
+    return jsonify({"status": "success", "cls": cls, "conf": conf, "active": active})
 
 @app.route('/api/switch_model', methods=['POST'])
 def switch_model():
@@ -1979,6 +2081,9 @@ def shrimp_dets():
         ],
         "config": {
             "conf": shrimp_tiled.CONF,
+            "classes": shrimp_tiled.CLASSES,
+            "conf_shrimp_active": shrimp_tiled.active_conf_shrimp(),
+            "conf_snail_active": shrimp_tiled.active_conf_snail(),
             "imgsz": shrimp_tiled.IMGSZ,
             "tiles": [shrimp_tiled.TILE_COLS, shrimp_tiled.TILE_ROWS],
             "overlap": shrimp_tiled.TILE_OVERLAP,
@@ -2015,19 +2120,21 @@ def shrimp_overlay():
               and current_model_name in SHRIMP_MODELS)
     with _shrimp_dets_lock:
         dets = list(_shrimp_dets) if active else []
-    # Key on the rounded boxes AND conf so a still shrimp is a cache hit across
-    # polls but the drawn score stays fresh when the model's conf jitters.
-    key = tuple((int(d[2]), int(d[3]), int(d[4]), int(d[5]), round(d[0], 2))
+    # Key on the rounded boxes, conf AND class so a still shrimp is a cache hit
+    # across polls but the drawn score stays fresh when the model's conf jitters.
+    key = tuple((int(d[2]), int(d[3]), int(d[4]), int(d[5]), round(d[0], 2), int(d[1]))
                 for d in dets)
     with _shrimp_overlay_lock:
         if _shrimp_overlay_cache["key"] != key:
             boxes = [(d[2], d[3], d[4], d[5]) for d in dets]
             labels = [f"{shrimp_tiled.CLASS_NAMES.get(int(d[1]), str(int(d[1])))} {d[0]:.2f}"
                       for d in dets]
+            # Shrimp red, snail blue, so the two classes are distinguishable at a glance.
+            colors = [(0, 0, 255) if int(d[1]) == 0 else (255, 0, 0) for d in dets]
             base = np.zeros((STREAM_H, STREAM_W, 3), dtype=np.uint8)
             overlay = shrimp_tiled.annotate_boxes(
                 base, boxes, (0, 0, 255), label_prefix="", transparent=True,
-                labels=labels)
+                labels=labels, colors=colors)
             ok, buf = cv2.imencode(".png", overlay)
             _shrimp_overlay_cache["key"] = key
             _shrimp_overlay_cache["png"] = buf.tobytes() if ok else None
