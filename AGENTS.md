@@ -48,10 +48,24 @@ detection.
   from a FRESH `yolo11n.pt` (kernel `lufre1/shrimp-yolo-finetune-4tile`,
   dataset `lufre1/shrimp-in-domain-shrimp-snail-4tile`). Dedicated inference
   `detect_snail_4tile()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
-  Trained + deployed 2026-10-19 (val mAP50 0.860; held-out class-0 F1 0.847,
-  best 2-class; ~0.9s/pass vs ~2s for the 8x2 models). Selectable in the UI,
-  not the default. The snail class fires many boxes (eval GT is sparse); the
-  live path publishes class 0 only.
+   Trained + deployed 2026-10-19 (val mAP50 0.860; held-out class-0 F1 0.847,
+   best 2-class; ~0.9s/pass vs ~2s for the 8x2 models). Selectable in the UI,
+   not the default. The snail class fires many boxes (eval GT is sparse); the
+   live path publishes class 0 only.
+- `shrimp_snail_4tile_v2.pt` — 2-class (0=red_shrimp, 1=snail), **2x2 @ 640
+   over the frame trimmed 5% on all four sides** (tiles 1152x648 native),
+   trained from a FRESH `yolo11n.pt` (kernel
+   `lufre1/shrimp-yolo-finetune-4tile-v2`, dataset
+   `lufre1/shrimp-in-domain-shrimp-snail-4tile-v2`). Dedicated inference
+   `detect_snail_4tile_v2()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
+   Trained + deployed 2026-10-26. Supersedes `shrimp_snail_4tile.pt`: v1's
+   misses were near-misses (boxes ~29% too tall, IoU 0.38-0.50 with the label)
+   from low per-shrimp resolution, and the 10% trim excluded border shrimp.
+   v2 cuts the trim to 5% and raises IMGSZ 512->640 so the larger tiles keep a
+   HIGHER network resolution (letterbox scale 0.556 vs 0.500). Held-out
+   class-0 F1 0.880 at its own profile (0.887 restricted to v1's 10%-trim
+   region, vs v1's 0.847 there). ~1.1s/pass on the Pi 5 CPU. Selectable in the
+   UI, not the default. Live path publishes class 0 only.
 - `set_config(model_name)` applies a profile to module globals; unknown names
   fall back to the default with a warning. `SHRIMP_MODELS` = registry keys.
 - Adding a model: registry entry + `switch_model()` allowed list + dropdown

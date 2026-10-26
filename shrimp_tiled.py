@@ -211,6 +211,21 @@ MODEL_CONFIGS = {
         CONF_SHRIMP=0.5,
         MOTION_GATE_TINY_MAX=40,
     ),
+    # 4-tile v2 (2026-10-25): same 2x2 grid but the edge trim cut from 10% to
+    # 5% (the 10% border was excluding real shrimp) and IMGSZ raised 512 -> 640.
+    # The smaller trim enlarges the native tiles (1024x576 -> 1152x648), which
+    # at IMGSZ 512 would have SHRUNK the per-shrimp network resolution (scale
+    # 0.500 -> 0.444); IMGSZ 640 restores and exceeds it (scale 0.556) to fix
+    # the box-size localization misses (detections ran ~29% too tall at 512).
+    # ~1.1 s/pass on the Pi 5 CPU (vs 0.7 s for v1, ~2 s for the 8x2 models).
+    "shrimp_snail_4tile_v2.pt": dict(
+        ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
+        TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=640,
+        TRIM=0.05,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        CONF_SHRIMP=0.5,
+        MOTION_GATE_TINY_MAX=40,
+    ),
 }
 DEFAULT_MODEL_CONFIG = "shrimp_red_416.pt"
 
@@ -435,12 +450,22 @@ def detect_snail_4tile(model, img, on_tile=None, tile_indices=None):
                       on_tile=on_tile, tile_indices=tile_indices)
 
 
+def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
+    """Dedicated inference for shrimp_snail_4tile_v2.pt: the frame trimmed 5%
+    on all four sides, a 2x2 grid over the trimmed frame, IMGSZ 640, and that
+    model's own conf ladder. Self-contained: always runs at this model's
+    training layout regardless of the active module-global profile."""
+    return _run_tiled(model, img, MODEL_CONFIGS["shrimp_snail_4tile_v2.pt"],
+                      on_tile=on_tile, tile_indices=tile_indices)
+
+
 # Dedicated per-model inference registry (2026-10-19): every fine-tuned tiled
 # model ships inference tailored to its training layout. Models with an entry
 # here are run through it by detect_for(); models without one use the generic
 # detect_tiled() at their set_config() profile.
 DETECT_BY_MODEL = {
     "shrimp_snail_4tile.pt": detect_snail_4tile,
+    "shrimp_snail_4tile_v2.pt": detect_snail_4tile_v2,
 }
 
 

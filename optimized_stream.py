@@ -28,8 +28,10 @@ api = Api(app)
 
 # --- AI STATE VARIABLES ---
 ai_enabled = False
-current_model_name = "shrimp_red_416.pt"  # default model (2026-10-02: the 416px
-                                          # random-crop fine-tune is now the live default)
+current_model_name = "shrimp_snail_4tile_v2.pt"  # default model (2026-10-26: the
+                                          # 4-tile v2 (2x2, 5% trim, 640px) is now the
+                                          # live default — best held-out F1 0.880 and
+                                          # the fastest tiled model, ~1.1 s/pass)
 print(f"Loading initial YOLO model: {current_model_name}...")
 model = None  # YOLO(current_model_name)
 model_lock = Lock()  
@@ -569,9 +571,10 @@ HTML_PAGE = """
                     <option value="yolo11s.pt">Small (Slower)</option>
                     <option value="yolo11m.pt">Medium (Very Slow)</option>
                     <option value="shrimp_red_n.pt">Shrimp (Red/Dwarf, Fine-tuned)</option>
-                    <option value="shrimp_red_416.pt" selected>Shrimp 416px (Fine-tuned, random crops)</option>
+                    <option value="shrimp_red_416.pt">Shrimp 416px (Fine-tuned, random crops)</option>
                     <option value="shrimp_snail_416.pt">Shrimp+Snail 416px (2-class, snail contrast)</option>
                     <option value="shrimp_snail_4tile.pt">Shrimp+Snail 4-tile 512px (2x2, trimmed, from nano)</option>
+                    <option value="shrimp_snail_4tile_v2.pt" selected>Shrimp+Snail 4-tile v2 640px (2x2, 5% trim)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
                 <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
@@ -1836,7 +1839,8 @@ def switch_model():
 
     if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
                           "shrimp_red_n.pt", "shrimp_red_416.pt",
-                          "shrimp_snail_416.pt", "shrimp_snail_4tile.pt"]:
+                          "shrimp_snail_416.pt", "shrimp_snail_4tile.pt",
+                          "shrimp_snail_4tile_v2.pt"]:
         if not os.path.isfile(new_model_name):
             return jsonify({"status": "error",
                             "message": f"model file not found on disk: {new_model_name}"}), 400
