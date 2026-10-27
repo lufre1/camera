@@ -957,6 +957,15 @@ LABEL_PAGE = """
         <label style="font-size:13px;color:#9aa;margin-left:8px"><input type="checkbox" id="chkSnails"> 🐌 with snails</label>
     </div>
     <div class="bar">
+        <label for="annModel" style="font-size:13px;color:#9aa">Annotate model:</label>
+        <select id="annModel" style="padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none"></select>
+        <label for="annConfShrimp" style="font-size:13px;color:#9aa">Shrimp conf:</label>
+        <input id="annConfShrimp" type="number" min="0" max="1" step="0.05" style="width:64px;padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+        <label for="annConfSnail" style="font-size:13px;color:#9aa">Snail conf:</label>
+        <input id="annConfSnail" type="number" min="0" max="1" step="0.05" style="width:64px;padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+        <button class="primary" id="btnAnnotate">🧠 Annotate</button>
+    </div>
+    <div class="bar">
         <button class="nav" id="btnPrev">← Prev</button>
         <button class="nav" id="btnNext">Next →</button>
         <button class="primary" id="btnSave">💾 Save (Enter)</button>
@@ -982,7 +991,8 @@ LABEL_PAGE = """
         Click the shrimp to drop a box of the chosen size (point mode) · click-drag to draw an exact
         rectangle · click a box's × to delete just that one · <kbd>U</kbd> undo · <kbd>C</kbd> clear ·
         <kbd>T</kbd> toggle class (shrimp/snail) · <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save ·
-        <kbd>←</kbd>/<kbd>→</kbd> prev/next · "Review labeled" to correct already-labeled frames
+        <kbd>←</kbd>/<kbd>→</kbd> prev/next · "Review labeled" to correct already-labeled frames ·
+        "Annotate" runs the selected model over the current frame to pre-fill boxes
     </p>
     <div id="done" style="display:none">
         <h3>Queue empty 🎉</h3>
@@ -1273,6 +1283,41 @@ clipSel.onchange = () => {
 document.getElementById('btnReload').onclick = () => { loadClips(); loadQueue(); };
 loadClips();
 loadQueue();
+
+// Annotate: run a selected model over the current frame and pre-fill the boxes.
+const ANN_MODELS = ['shrimp_red_416.pt', 'shrimp_snail_416.pt',
+                    'shrimp_snail_4tile.pt', 'shrimp_snail_4tile_v2.pt'];
+const annModel = document.getElementById('annModel');
+annModel.innerHTML = ANN_MODELS.map(m =>
+    '<option value="' + m + '">' + m + '</option>').join('');
+annModel.value = 'shrimp_snail_4tile_v2.pt';
+document.getElementById('annConfShrimp').value = 0.5;
+document.getElementById('annConfSnail').value = 0.25;
+document.getElementById('btnAnnotate').onclick = async () => {
+    if (!current) return;
+    const btn = document.getElementById('btnAnnotate');
+    btn.disabled = true;
+    try {
+        const d = await (await fetch('/api/label/annotate', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name: current, clip,
+                model: annModel.value,
+                conf_shrimp: parseFloat(document.getElementById('annConfShrimp').value),
+                conf_snail: parseFloat(document.getElementById('annConfSnail').value)
+            })
+        })).json();
+        if (d.status !== 'ok') { alert(d.message); return; }
+        boxes = d.boxes || [];
+        draw();
+        document.getElementById('status').innerText =
+            current + ' — ' + boxes.length + ' box(es) from ' + d.model;
+    } catch (e) {
+        alert('annotate failed: ' + e);
+    } finally {
+        btn.disabled = false;
+    }
+};
 </script>
 </body>
 </html>
@@ -1462,6 +1507,64 @@ def label_boxes():
                               "x2": (cx + w / 2) * W, "y2": (cy + h / 2) * H,
                               "cls": int(cls)})
     return jsonify({"boxes": boxes})
+
+
+@app.route('/api/label/annotate', methods=['POST'])
+def label_annotate():
+    """Run a selected model over a frame and return its detections as editable
+    boxes (same {x1,y1,x2,y2,cls} shape as /api/label/boxes), so the label UI
+    can pre-fill the current image for correction. Stateless: uses
+    shrimp_tiled.detect_for() (each model's dedicated inference), and restores
+    the shared confidence overrides afterwards so the live stream is untouched.
+    """
+    data = request.get_json(silent=True) or {}
+    clip = data.get("clip")
+    name = data.get("name", "")
+    raw_p, _ = _label_paths(name, clip)
+    if raw_p is None:
+        return jsonify({"status": "error", "message": "unknown frame"}), 404
+    model_name = data.get("model") or current_model_name
+    if model_name not in shrimp_tiled.MODEL_CONFIGS:
+        return jsonify({"status": "error",
+                        "message": f"no tiling profile for model '{model_name}'"}), 400
+    if not os.path.isfile(model_name):
+        return jsonify({"status": "error",
+                        "message": f"model file not found on disk: {model_name}"}), 400
+    try:
+        conf_shrimp = float(data.get("conf_shrimp"))
+    except (TypeError, ValueError):
+        conf_shrimp = None
+    try:
+        conf_snail = float(data.get("conf_snail"))
+    except (TypeError, ValueError):
+        conf_snail = None
+    img = cv2.imread(raw_p)
+    if img is None:
+        return jsonify({"status": "error", "message": "unreadable frame"}), 500
+    H, W = img.shape[:2]
+    try:
+        m = _get_eval_model(model_name)
+        with model_lock:
+            shrimp_tiled.set_config(model_name)
+            shrimp_tiled.set_conf_override(conf_shrimp)
+            shrimp_tiled.set_snail_conf_override(conf_snail)
+            try:
+                dets = shrimp_tiled.detect_for(model_name, m, img)
+            finally:
+                shrimp_tiled.set_conf_override(None)
+                shrimp_tiled.set_snail_conf_override(None)
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+    boxes = []
+    for d in dets:
+        c, cls, x1, y1, x2, y2 = d
+        if cls not in (0, 1):
+            continue
+        boxes.append({"x1": float(x1), "y1": float(y1),
+                      "x2": float(x2), "y2": float(y2),
+                      "cls": int(cls), "conf": float(c)})
+    return jsonify({"status": "ok", "boxes": boxes, "model": model_name,
+                    "conf_shrimp": conf_shrimp, "conf_snail": conf_snail})
 
 
 @app.route('/api/label/save', methods=['POST'])
