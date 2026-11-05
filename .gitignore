@@ -8,6 +8,9 @@ __pycache__/
 .env
 .env.*
 notebooks/shrimp/push*/
+# Root copy of the training script has a hardcoded ROBOFLOW_API_KEY (the
+# key-free copy is notebooks/shrimp/train_shrimp_v2.py). Never commit it.
+shrimp-yolo-finetune-v2.py
 
 # Model weights
 *.pt
