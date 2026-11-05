@@ -1,54 +1,58 @@
+# Python
 __pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Secrets / local Kaggle push scratch (contains injected credentials)
 .env
 .env.*
-yolo*
-# local Kaggle push scratch (contains injected secrets) - never commit
-notebooks/shrimp/push*
+notebooks/shrimp/push*/
 
 # Model weights
 *.pt
+*.onnx
+yolo*
 models/
-models_2025_05_02/
-models_2025_05_03/
-shrimp_weights_v1/
+models_*/
+shrimp_weights_*/
 kaggle_output/
+runs/
 
-# Captured frames & validation images
-live_frame_*.jpg
-live_capture.jpg
-validation_*.jpg
-
-# Dataset images (labels are committed, images are regenerable)
-shrimp_dataset
-shrimp_dataset/raw/
-shrimp_dataset/eval/images/
-shrimp_dataset/review/
+# Generated training sets. The hand-made label files are the only dataset
+# state we version; images/crops/clips are regenerable.
+shrimp_dataset/*
+!shrimp_dataset/labels/
+!shrimp_dataset/labels/*.txt
+!shrimp_dataset/eval/
+shrimp_dataset/eval/*
+!shrimp_dataset/eval/labels/
+!shrimp_dataset/eval/labels/*.txt
 shrimp_in_domain/
 shrimp_in_domain_*/
-shrimp_snail_bootstrap_416/
-shrimp_weights_416/
+shrimp_snail_bootstrap_*/
 shrimp_mined_neg/
 preprocessed_images/
 
-# Generated / scratch outputs
+# Captured frames, validation renders, scratch outputs
+live_frame_*.jpg
+live_capture.jpg
+validation_*.jpg
 merged/
 compare_out/
 
 # Logs & diagnostics
-fetch.log
+*.log
 logs/
 results.csv
-shrimp-yolo-finetune-v2.log
 auto_deploy_diag.txt
 
-# Backup files
+# Backups
 *.bak
-*.bak-orig
 *.bak-*
-
-# Root copy of the training script contains a hardcoded ROBOFLOW_API_KEY
-# (the clean, key-free copy lives in notebooks/shrimp/). Never commit it.
-shrimp-yolo-finetune-v2.py
+*.orig
+stream_fullhd.py_bu
+*_bu
 
 # Empty scratch file
 GEMINI.md

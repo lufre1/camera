@@ -1,13 +1,24 @@
 # AGENTS.md — operating notes for coding agents in this repo
 
-Raspberry Pi 5 tank camera: Flask MJPEG stream (`optimized_stream.py`, systemd
-`python_camera_stream.service`, runs as root), YOLO shrimp detection
-(`shrimp_tiled.py`: tiled inference + motion gate + static-FP registry),
-labeling via the `/label` page, and a Kaggle fine-tune loop (kernel
-`lufre1/shrimp-yolo-finetune-v2`, source `notebooks/shrimp/push_v2/`).
+Raspberry Pi 5 tank camera: Flask MJPEG stream (systemd
+`python_camera_stream.service`; entrypoint `optimized_stream.py`, app code in
+`stream_app/`), YOLO shrimp detection (`shrimp_tiled.py`: tiled inference +
+motion gate + static-FP registry), labeling via the `/label` page, and a Kaggle
+fine-tune loop (kernel `lufre1/shrimp-yolo-finetune-v2`, source
+`notebooks/shrimp/push_v2/`).
 The live detection model is `shrimp_snail_4tile_v2.pt` (2-class, 2x2 @ 640 over
 the 5%-trimmed frame; the only fine-tuned model left after the 2026-11-05
 retirement — see model registry).
+
+## Web app layout
+
+`optimized_stream.py` only builds the app and starts the threads. Routes live in
+`stream_app/`: `web.py` (dashboard + core API), `labels.py` (`/label` + label
+API), `evalview.py` (`/eval`), with `state.py` (shared globals/paths/model
+catalog), `camera.py` (lazy Picamera2 lifecycle) and `detection.py` (worker,
+overlay, stats). Templates are in `templates/`, JS/CSS in `static/`. The camera
+opens on the first viewer, so importing the app or tests never touches the
+sensor.
 
 ## Environment
 
@@ -15,6 +26,9 @@ retirement — see model registry).
   `/home/pi/cam/bin/kaggle`.
 - Inference is **CPU-only** (torch 2.7.0+cpu; no CUDA/Hailo/ONNX). Do NOT batch
   tiles into one `model()` call — benchmarked ~1.2x slower than per-tile calls.
+- Tests: `/home/pi/cam/bin/python -m unittest discover -v` (tiling, per-model
+  dispatch, label round trip, routes, overlay ETag). No camera or `.pt` weights
+  needed — picamera2/ultralytics imports are lazy.
 
 ## Workflow skills
 
@@ -37,8 +51,8 @@ detection.
   (kernel `lufre1/shrimp-yolo-finetune-4tile-v2`, dataset
   `lufre1/shrimp-in-domain-shrimp-snail-4tile-v2`). Dedicated inference
   `detect_snail_4tile_v2()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
-  Trained + deployed 2026-10-26; ~1.1s/pass on the Pi 5 CPU; live path
-  publishes class 0 only (snail is a training-time contrast class).
+  Trained + deployed 2026-10-26; ~1.1s/pass on the Pi 5 CPU; the live path
+  publishes both classes for 2-class models (shrimp red, snail blue).
   Class-0 F1 **0.883** (P 0.914 / R 0.855, TP159 FP15 FN27) on the 55-frame
   eval split as of 2026-11-05 (200 shrimp GT; ±0.03 noise, only >0.02 deltas
   count).
@@ -53,9 +67,12 @@ detection.
   Base `yolo11*.pt` stay (training initializers + base-model UI options).
 - `set_config(model_name)` applies a profile to module globals; unknown names
   fall back to the default (`DEFAULT_MODEL_CONFIG` = `shrimp_snail_4tile_v2.pt`)
-  with a warning. `SHRIMP_MODELS` = registry keys.
-- Adding a model: registry entry + `switch_model()` allowed list + dropdown
-  `<option>` in `optimized_stream.py` (see `add-model-to-dashboard` skill).
+  with a warning.
+- Adding a model: add the registry entry, then add its display label to
+  `MODEL_LABELS` in `stream_app/state.py`. `SELECTABLE_MODELS` (base models +
+  registry entries with `CLASSES >= 2`) drives both the dropdown and
+  `/api/switch_model` validation, so no other list needs editing (see
+  `add-model-to-dashboard` skill).
 
 ### Measured dead ends (2026-11-04, v2 profile, 55-frame eval, class-0 F1)
 
@@ -93,6 +110,12 @@ only fine-tuned model is the 4-tile v2, which uses its dedicated path; models
 without a DETECT_BY_MODEL entry run the generic `detect_tiled()` at their
 set_config() profile, TRIM=0 unless the profile sets it.)
 
+The live worker passes `model_name` to `update()`, which dispatches through
+`detect_for()` and applies the same profile to the motion gate. `/label`
+annotate and `/eval` render temporarily `set_config(model)` + `detect_for()`
+under the model lock, then restore the active config in `finally` so an eval
+request cannot leave the live pipeline on another model's layout.
+
 ## Dataset: 2-class random crops
 
 - Classes: 0=red_shrimp, 1=snail (`shrimp_tiled.CLASS_NAMES`); empty label file
@@ -120,8 +143,16 @@ set_config() profile, TRIM=0 unless the profile sets it.)
 - `detect_tiled(..., on_tile=cb)` / `update(..., on_tile=cb)`: optional
   per-tile callback for incremental box publishing; the gated+tracked result
   replaces partials at pass end. Optional — other callers unaffected.
-- Model switch: `/api/switch_model` (allowed list in `switch_model()`),
-  `set_config()` on switch/lazy-load.
+- `update(..., model_name=...)` dispatches through `detect_for()` so the live
+  path runs the model's dedicated inference; the worker passes the active
+  name. The dedicated v2 path copies the active confidence overrides, so the
+  dashboard sliders apply.
+- Model switch: `/api/switch_model` validates against
+  `state.SELECTABLE_MODELS`, then `set_config()` + lazy load under the model
+  lock. The worker re-applies `set_config(current_model_name)` each pass.
+- Overlay: boxes are drawn client-side (`static/overlay.js`) from
+  `/api/shrimp_dets` on a 640x360 canvas; `/shrimp_overlay.png` remains for
+  non-browser callers and supports ETag/304.
 
 ## Kaggle quirks (each cost a failed run)
 

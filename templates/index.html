@@ -1,65 +1,101 @@
 <!DOCTYPE html>
-<html lang="en">
+<html>
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Tank Camera — Shrimp Detection Dashboard</title>
-    <style>
-        body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1a1b26; color: #c9d1d9; }
-        h1 { margin: 0 0 8px 0; font-size: 1.4rem; }
-        .subtitle { color: #56d3dd; font-size: 0.85rem; margin-bottom: 12px; }
-        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 12px; max-width: 1600px; margin: 0 auto; }
-        .card { background: #16161e; border: 1px solid #32324f; border-radius: 8px; overflow: hidden; position: relative; transition: transform 0.1s, box-shadow 0.1s; }
-        .card:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(0,0,0,0.35); border-color: #56d3dd; }
-        .card img { display: block; width: 100%; height: auto; background: #0f0f14; }
-        .stream-badge { position: absolute; top: 6px; left: 8px; padding: 2px 8px; font-size: 12px; border-radius: 4px; background: rgba(86, 211, 221, 0.15); color: #56d3dd; border: 1px solid rgba(86, 211, 221, 0.3); }
-        .fp-badge { position: absolute; top: 6px; left: 8px; padding: 2px 8px; font-size: 12px; border-radius: 4px; background: rgba(255, 71, 87, 0.15); color: #f7768e; border: 1px solid rgba(255, 71, 87, 0.3); }
-        .card-title { position: absolute; bottom: 6px; left: 8px; padding: 4px 10px; font-size: 12px; background: rgba(26,27,38,0.9); border-radius: 4px; white-space: nowrap; }
-        .legend { position: absolute; bottom: 6px; right: 8px; padding: 4px 10px; font-size: 11px; background: rgba(26,27,38,0.9); border-radius: 4px; display: flex; gap: 12px; }
-        .legend-item { display: flex; align-items: center; gap: 4px; }
-    </style>
+    <title>Pi Camera Dashboard</title>
+    <link rel="stylesheet" href="/static/dashboard.css">
 </head>
 <body>
-    <div style="max-width:1600px;margin-left:auto;margin-right:auto;">
-        <h1>Tank Camera — Shrimp Detection Dashboard</h1>
-        <div class="subtitle">YOLOv8n fine-tuned on shrimp + snail hard negatives • Model: {{ model_name }}</div>
+    <h2>Raspberry Pi 5 Live Camera Stream</h2>
+    
+    <div style="display: flex; gap: 20px; flex-wrap: wrap;">
+        <div class="controls">
+            <h3>Object Detection (YOLO)</h3>
+            <div style="margin-bottom: 15px;">
+                <strong>AI Detection: </strong>
+                <button onclick="toggleAI()">Turn ON / OFF</button>
+                <span id="ai_status" style="margin-left: 10px; font-weight: bold; color: red;">OFF</span>
+            </div>
+            
+            <div>
+                <strong>Select Model: </strong>
+                <select id="model_select">
+                    {% for name in selectable_models %}
+                    <option value="{{ name }}"{% if name == default_model %} selected{% endif %}>{{ model_labels.get(name, name) }}</option>
+                    {% endfor %}
+                </select>
+                <button onclick="switchModel()">Load Model</button>
+                <span id="model_status" style="margin-left: 10px; font-style: italic;"></span>
+            </div>
+            <div style="margin-top:12px;">
+                <strong>Shrimp confidence: </strong>
+                <input type="range" id="shrimp_conf_slider" min="0.05" max="0.95" step="0.05" value="0.50" oninput="onConfInput(0)" style="width:45%; vertical-align:middle;">
+                <span id="shrimp_conf_value" style="font-weight:bold; margin-left:6px;">0.50</span>
+                <button onclick="resetConf(0)" title="Reset to model default" style="padding:4px 10px; margin-left:6px;">&#8634;</button>
+            </div>
+            <div id="snail_conf_row" style="margin-top:12px; display:none;">
+                <strong>Snail confidence: </strong>
+                <input type="range" id="snail_conf_slider" min="0.05" max="0.95" step="0.05" value="0.25" oninput="onConfInput(1)" style="width:45%; vertical-align:middle;">
+                <span id="snail_conf_value" style="font-weight:bold; margin-left:6px;">0.25</span>
+                <button onclick="resetConf(1)" title="Reset to model default" style="padding:4px 10px; margin-left:6px;">&#8634;</button>
+            </div>
+            <a href="/cam" class="full-screen-btn">📺 Go to Full Livestream (/cam)</a>
+            <a href="/label" class="full-screen-btn" style="background-color:#6f42c1;">🦐 Label Shrimp Dataset</a>
+            <a href="/eval" class="full-screen-btn" style="background-color:#17a2b8;">🧪 Eval Split (old/new/GT)</a>
+            <a href="/compare" class="full-screen-btn" style="background-color:#e83e8c;">🧪 CONF Comparison</a>
+            <a href="/api/shrimp_dets" target="_blank" class="full-screen-btn" style="background-color:#6c757d;">🔍 Detection Debug (JSON)</a>
+            <button onclick="captureFrame()" style="margin-top:15px; display:block; width:100%;">📸 Capture Frame</button>
+            <span id="capture_result" style="font-size:0.8em; color:#555; display:block; margin-top:4px;"></span>
+        </div>
 
-        <div class="grid" id="grid"></div>
+        <div class="controls">
+            <h3>System Status</h3>
+            <div class="stat-row">
+                <span class="stat-label">CPU</span><span class="stat-value" id="stat_cpu">–</span>
+                <div class="meter"><div id="stat_cpu_bar"></div></div>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">RAM</span><span class="stat-value" id="stat_ram">–</span>
+                <span class="stat-sub" id="stat_ram_detail"></span>
+                <div class="meter"><div id="stat_ram_bar"></div></div>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">WiFi</span><span class="stat-value" id="stat_wifi">–</span>
+                <span class="stat-sub" id="stat_wifi_detail"></span>
+                <div class="meter" id="stat_wifi_meter"><div id="stat_wifi_bar"></div></div>
+            </div>
+            <div class="stat-row" id="stat_temp_row">
+                <span class="stat-label">Temp</span><span class="stat-value" id="stat_temp">–</span>
+            </div>
+        </div>
+
+        <div class="controls">
+            <h3>Shrimp Detection</h3>
+            <div class="stat-row">
+                <span class="stat-label">Active</span><span class="stat-value" id="sd_active">–</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Detections</span><span class="stat-value" id="sd_count">–</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Last update</span><span class="stat-value" id="sd_last">–</span>
+            </div>
+            <div class="stat-row">
+                <span class="stat-label">Config</span><span class="stat-sub" id="sd_cfg"></span>
+            </div>
+        </div>
     </div>
-    <script>
-        (function() {
-            var grid = document.getElementById("grid");
-            var streamUrl = window.location.origin + "/stream";
-            var minedGridUrl = window.location.origin + "/mined-grid";
+    <br>
+    <div id="streamStage" style="position: relative; max-width: 800px; border: 3px solid #333; border-radius: 8px; overflow: hidden;">
+        <img src="/video_feed" id="streamFrame" style="display: block; width: 100%; height: auto;">
+        <canvas id="shrimpOverlay" width="2560" height="1440" style="position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;"></canvas>
+    </div>
 
-            // Spawn MJPEG stream card
-            var frameId = 0;
-            var streamCard = document.createElement("div");
-            streamCard.className = "card";
-            streamCard.innerHTML = '<img src="'+streamUrl+'/?t='+frameId+'" alt="live">';
-            grid.appendChild(streamCard);
+    <div id="pi3Stage" style="position: relative; max-width: 800px; margin-top: 20px; border: 3px solid #333; border-radius: 8px; overflow: hidden;">
+        <div style="position: absolute; top: 10px; left: 12px; z-index: 2; background: rgba(0,0,0,0.6); color: #fff; padding: 4px 12px; border-radius: 6px; font-family: Arial, sans-serif; font-weight: bold;">Pi 3</div>
+        <img src="/pi3_feed" style="display: block; width: 100%; height: auto;">
+    </div>
 
-            setInterval(function() {
-                frameId++;
-                var imgEl = streamCard.querySelector("img");
-                if (imgEl) {
-                    imgEl.src = streamUrl + "/?t=" + frameId;
-                    var card = imgEl.closest(".card");
-                    if (card) {
-                        card.style.transition = "opacity 0.6s";
-                        card.style.opacity = "0.15";
-                        setTimeout(function() { grid.removeChild(card); }, 700);
-                    }
-                }
-            }, 250);
-
-            // Spawn mined-grid card
-            var minedCard = document.createElement("div");
-            minedCard.className = "card";
-            minedCard.innerHTML = '<a href="'+minedGridUrl+'" style="display:block;width:100%;height:100%;text-decoration:none;"><img src="'+minedGridUrl+'" alt="mined"></a>';
-            grid.appendChild(minedCard);
-
-        })();
-    </script>
+    <script src="/static/overlay.js"></script>
+    <script src="/static/dashboard.js"></script>
 </body>
 </html>

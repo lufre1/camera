@@ -1,168 +1,119 @@
-***
+# Raspberry Pi 5 tank camera
 
-# Raspberry Pi Camera Livestream & Auto-Capture 📷
+Flask app that streams the Pi camera over MJPEG, runs tiled YOLO shrimp/snail
+detection on the CPU, and serves the tools used to label frames, review the
+held-out eval split, and compare model versions.
 
-This repository contains the configuration and setup scripts needed to turn a Raspberry Pi into a reliable, continuously running camera livestreaming server. It features an automated Python video stream, NGINX reverse proxying for traffic management, cron-based automated image capturing, and a hardware watchdog to ensure maximum uptime by recovering from freezes errors.
+`AGENTS.md` documents the detection conventions, model registry and the Kaggle
+fine-tune loop. This README covers running and installing the app.
 
-## Features
+## Layout
 
-* **Continuous Video Feed:** Automatically starts the camera stream on boot using `systemd`.
-* **Traffic Forwarding:** Uses NGINX as a reverse proxy to serve the stream cleanly and handle large request sizes.
-* **Automated Image Capture:** Schedules hourly snapshot captures using `cron`.
-* **High Reliability:** Hardware watchdog configured to reboot the Pi automatically in case of critical system hangs.
-
----
-
-## ⚙️ Prerequisites
-
-* Raspberry Pi running Raspberry Pi OS.
-* A connected and enabled camera module.
-* Basic required packages (Python 3, NGINX).
-
----
-
-## Install Script (NOT TESTED!)
-How to use it:
-
-    Make the script executable: Before you can run it, you need to grant execution permissions. Navigate to your downloaded repository and run:
-    Bash
 ```
-    chmod +x install.sh
-```
-    Run the script with sudo: Because it creates a systemd service, it requires root access.
-    Bash
-```
-    sudo ./install.sh
+optimized_stream.py     entrypoint: create_app() + background threads
+stream_app/
+  state.py              shared globals, paths, model catalog
+  camera.py             lazy Picamera2 lifecycle, MJPEG generators
+  detection.py          tiled-detector worker, overlay PNG, system stats
+  web.py                Flask factory + dashboard/API routes
+  labels.py             /label page + label API
+  evalview.py           /eval page + old/new/GT overlay API
+shrimp_tiled.py         tiling core, motion gate, tracker, profiled inference
+templates/ static/      HTML templates and JS/CSS assets
+tests/                  unittest suite (no camera or weights required)
 ```
 
-## 🛠️ Step-by-Step Setup Guide
+The camera is created on the first viewer connection, not at import, so the
+app and tests can be imported while the service is running.
 
-### 1. Python Virtual Environment (venv)
+## Pages
 
-Raspberry Pi OS comes with `venv` pre-installed. It is highly recommended to isolate the project dependencies.
+| Path       | Purpose |
+|------------|---------|
+| `/`        | stream, AI controls, confidence sliders, system stats |
+| `/cam`     | full-screen stream |
+| `/label`   | label shrimp/snail boxes (optionally on a recorded clip or the eval split) |
+| `/eval`    | eval frames with old/new predictions and ground truth as toggleable layers |
+| `/compare` | CONF-threshold comparison grid (`compare_out/`) |
 
-**Create and Activate:**
+## Install on the Pi
+
 ```bash
-# Create the virtual environment named 'cam'
-python3 -m venv cam
+sudo ./install.sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now python_camera_stream.service
+```
 
-# Activate it
+`install.sh` installs `python3-picamera2` from apt, creates a venv with
+`--system-site-packages` (so Picamera2 is inherited), installs
+`requirements.txt`, and writes the systemd unit. The service runs as the
+invoking user with the `video` group; if the sensor cannot be opened, check
+that the user is in `video` (`groups`) or set `User=root` in the unit.
+
+Run it by hand while developing:
+
+```bash
 source cam/bin/activate
+python optimized_stream.py
 ```
-*Once activated, install your required packages using `pip install <package_name>`. To exit the environment, simply run `deactivate`.*
 
-**Running Scripts with Sudo:**
-When using `sudo`, the system environment is used instead of the virtual environment. To run a script as root using your venv packages, always use the absolute path to the venv's Python binary. You can find this path by activating the venv and running `which python` (e.g., `/home/pi/cam/bin/python`).
+## Tests
 
-### 2. Autostart Service (Systemd)
-
-To ensure the camera stream starts automatically when the Raspberry Pi boots, create a `systemd` service.
-
-1. Open a new service file:
-   ```bash
-   sudo nano /etc/systemd/system/python_camera_stream.service
-   ```
-2. Paste the following configuration:
-   ```ini
-   [Unit]
-   Description=My Python Script Service
-   After=multi-user.target
-
-   [Service]
-   Type=simple
-   User=root
-   WorkingDirectory=/home/pi/Desktop/camera
-   ExecStart=/home/pi/cam/bin/python /home/pi/Desktop/camera/optimized_stream.py
-   ExecStartPre=/bin/sleep 10
-   Restart=always
-
-   [Install]
-   WantedBy=multi-user.target
-   ```
-3. Enable and start the service:
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl enable python_camera_stream.service
-   sudo systemctl start python_camera_stream.service
-   ```
-
-### 3. NGINX Reverse Proxy Configuration
-
-NGINX is used to route traffic from port 80/8080 to the internal Python Flask server running on port 5000. 
-
-1. Open the default NGINX site configuration:
-   ```bash
-   sudo nano /etc/nginx/sites-available/default
-   ```
-2. Modify the `server` block to include the following proxy configurations (boilerplate comments removed for clarity):
-   ```nginx
-   server {
-       listen 80 default_server;
-       listen [::]:80 default_server;
-       listen 8080; # Added listener
-       
-       server_name _;
-       root /var/www/html;
-       index index.html index.htm index.nginx-debian.html;
-
-       # Allow large request sizes if needed
-       client_max_body_size 100M;
-
-       # Standard traffic routing
-       location / {
-           proxy_pass http://127.0.0.1:5000$request_uri;
-           proxy_set_header Host $host;
-           proxy_set_header X-Real-IP $remote_addr;
-           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-       }
-
-       # Livestream video feed routing (buffering disabled for lower latency)
-       location /video_feed {
-           proxy_pass http://127.0.0.1:5000/video_feed;
-           proxy_buffering off;
-           proxy_set_header Host $host;
-           proxy_set_header X-Real-IP $remote_addr;
-       }
-   }
-   ```
-3. Restart NGINX to apply changes:
-   ```bash
-   sudo systemctl restart nginx
-   ```
-
-### 4. Automated Image Capturing (Cron)
-
-Set up a `cron` job to automatically trigger an image capture every hour via the local API.
-
-1. Edit the crontab for the `pi` user:
-   ```bash
-   crontab -e
-   ```
-2. Add the following line to the bottom of the file:
-   ```cron
-   # Triggers an image capture at the top of every hour
-   0 * * * * curl -s http://localhost:5000/capture
-   ```
-
-*(Note: If you need a daily autoreboot, you can also add a reboot schedule to the root crontab via `sudo nano /etc/crontab`)*.
-
-### 5. Hardware Watchdog Setup
-
-To prevent OOM (Out of Memory) errors and total freezes from remaining undetected, configure the systemd hardware watchdog. This ensures the Pi automatically reboots if the system locks up.
-
-1. Edit the systemd configuration file:
-   ```bash
-   sudo nano /etc/systemd/system.conf
-   ```
-2. Find, uncomment, and modify (or add) the following lines:
-   ```toml
-   RuntimeWatchdogSec=14
-   RebootWatchdogSec=2min
-   ```
-3. Save the file and reboot the Raspberry Pi to apply the watchdog. 
-
-**Monitoring the Watchdog:**
-You can verify that the watchdog is actively running with the following command:
 ```bash
-systemctl show | grep -i watchdog
+/home/pi/cam/bin/python -m unittest discover -v
 ```
+
+The suite covers tiling geometry, per-model dispatch, the label save/skip/read
+round trip, page rendering, the overlay ETag/304 path and model-switch
+validation. It stubs no hardware because picamera2/ultralytics are imported
+lazily; it does need `flask`, `opencv-python-headless`, `numpy` and `psutil`.
+
+## Models
+
+The live detector is `shrimp_snail_4tile_v2.pt` (2-class, 2x2 tiles at IMGSZ
+640 over the frame trimmed 5% per edge). `shrimp_tiled.MODEL_CONFIGS` holds the
+tiling profile for every model; `stream_app/state.py` derives the selectable
+list from it, so the dashboard dropdown and `/api/switch_model` stay in sync.
+Adding a model is described in `.opencode/skills/add-model-to-dashboard`.
+
+## Optional host setup
+
+NGINX (proxy port 80/8080 to Flask on 5000):
+
+```nginx
+server {
+    listen 80 default_server;
+    listen 8080;
+    server_name _;
+    root /var/www/html;
+    client_max_body_size 100M;
+
+    location / {
+        proxy_pass http://127.0.0.1:5000$request_uri;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location /video_feed {
+        proxy_pass http://127.0.0.1:5000/video_feed;
+        proxy_buffering off;
+    }
+}
+```
+
+Hourly snapshot for the timelapse folder (`/capture` skips dark frames):
+
+```cron
+0 * * * * curl -s http://localhost:5000/capture
+```
+
+Hardware watchdog (optional, protects against full system freezes):
+
+```ini
+# /etc/systemd/system.conf
+RuntimeWatchdogSec=14
+RebootWatchdogSec=2min
+```
+
+Check it with `systemctl show | grep -i watchdog`.

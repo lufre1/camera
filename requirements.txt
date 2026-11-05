@@ -1,0 +1,14 @@
+# Runtime dependencies for the Pi camera + shrimp detector.
+#
+# picamera2 is NOT a pip package here: install the Debian package
+# (`sudo apt install python3-picamera2`) and create the venv with
+# `python3 -m venv --system-site-packages` so it is inherited.
+#
+# On the Pi 5 install torch from the CPU wheel index; ultralytics pulls torch
+# automatically, but pinning the CPU build avoids downloading CUDA wheels:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+flask>=2.2
+opencv-python-headless>=4.8
+numpy>=1.24
+psutil>=5.9
+ultralytics>=8.3

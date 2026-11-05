@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>CONF comparison</title>
+    <style>
+        body { background: #111; color: #eee; font-family: sans-serif; margin: 20px; }
+        h1 { font-size: 22px; }
+        .legend { font-size: 18px; margin: 12px 0; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(480px, 1fr)); gap: 12px; }
+        figure { margin: 0; }
+        img { width: 100%; border: 1px solid #444; }
+        figcaption { font-size: 12px; color: #aaa; }
+        a { color: #4da6ff; }
+    </style>
+</head>
+<body>
+<a href="/">&larr; Dashboard</a>
+<h1>CONF comparison</h1>
+<div class="legend">RED = conf 0.10 &nbsp; GREEN = conf 0.25 &nbsp; BLUE = ground truth</div>
+{% if files %}
+<div class="grid">
+    {% for f in files %}
+    <figure><img src="/compare/{{ f }}" alt="{{ f }}"><figcaption>{{ f }}</figcaption></figure>
+    {% endfor %}
+</div>
+{% else %}
+<p>No comparison images in <code>compare_out/</code>.</p>
+{% endif %}
+</body>
+</html>

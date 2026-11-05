@@ -150,7 +150,7 @@ SNAIL_CONF_OVERRIDE = None  # user-set class-1 (snail) threshold; None = use pro
 # inference must match training to behave as trained. The live stream selects
 # the model by filename, so tiling params are keyed by model name. set_config()
 # writes the active profile onto the module globals above, so detect_tiled /
-# update / _tiles / _conf_for work unchanged. Every entry point (stream
+# update / _tiles work unchanged. Every entry point (stream
 # startup, eval/CLI/pack scripts) calls set_config() before inferring; the
 # module-global defaults above are only the pre-set_config initial values.
 #
@@ -332,10 +332,6 @@ def _conf_for_size(min_side, conf_by_size):
     return CONF
 
 
-def _conf_for(min_side):
-    return _conf_for_size(min_side, CONF_BY_SIZE)
-
-
 def _finalize_dets(dets, rw, rh, conf_shrimp=None, conf_snail=None):
     """Apply the post-inference filters (max-area, per-class conf, cross-tile NMS)
     to a merged detection list. Shared by detect_tiled() and its incremental
@@ -449,8 +445,13 @@ def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
     """Dedicated inference for shrimp_snail_4tile_v2.pt: the frame trimmed 5%
     on all four sides, a 2x2 grid over the trimmed frame, IMGSZ 640, and that
     model's own conf ladder. Self-contained: always runs at this model's
-    training layout regardless of the active module-global profile."""
-    return _run_tiled(model, img, MODEL_CONFIGS["shrimp_snail_4tile_v2.pt"],
+    training layout regardless of the active module-global profile. The
+    effective (UI-override-aware) thresholds are copied in so the live
+    confidence sliders still apply."""
+    profile = dict(MODEL_CONFIGS["shrimp_snail_4tile_v2.pt"])
+    profile["CONF_SHRIMP"] = active_conf_shrimp()
+    profile["CONF_SNAIL"] = active_conf_snail()
+    return _run_tiled(model, img, profile,
                       on_tile=on_tile, tile_indices=tile_indices)
 
 
@@ -513,11 +514,16 @@ def _active_track(track_state, box):
     return False
 
 
-def update(state, model, img, track_state=None, on_tile=None, tile_indices=None):
+def update(state, model, img, track_state=None, on_tile=None, tile_indices=None,
+           model_name=None):
     """Gated detection: tiled inference, then motion gate, shape priors and
     the static-FP registry. Returns the same box format as detect_tiled()
     ([conf, cls, x1, y1, x2, y2] in full-frame pixels); this pass's rejected
     boxes are stored in state["rejected"] for /api/shrimp_dets.
+
+    model_name (optional): dispatch through detect_for() so a model with
+    dedicated inference always runs at its own training layout. None keeps the
+    generic active-profile path (backward compatible).
 
     tile_indices (optional): forwarded to detect_tiled(); a subset of tiles to
     infer (the live worker's focused pass around active tracks). None = full grid.
@@ -574,7 +580,12 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None)
     def _on_tile(partial):
         if on_tile is not None:
             on_tile([d for d in partial if d[1] == 0 or (two_class and d[1] == 1)])
-    dets = detect_tiled(model, img, on_tile=_on_tile, tile_indices=tile_indices)
+    if model_name is None:
+        dets = detect_tiled(model, img, on_tile=_on_tile,
+                            tile_indices=tile_indices)
+    else:
+        dets = detect_for(model_name, model, img, on_tile=_on_tile,
+                          tile_indices=tile_indices)
     dets = [d for d in dets if d[1] == 0 or (two_class and d[1] == 1)]
 
     # --- prune registry: expired, or the region is moving again ---

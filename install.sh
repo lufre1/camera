@@ -13,7 +13,7 @@ REAL_USER=${SUDO_USER:-$(whoami)}
 REPO_DIR=$(pwd)
 VENV_DIR="$REPO_DIR/cam"
 PYTHON_BIN="$VENV_DIR/bin/python"
-SCRIPT_PATH="$REPO_DIR/stream_fullhd.py" # Updated to your current script name
+SCRIPT_PATH="$REPO_DIR/optimized_stream.py"
 SERVICE_FILE="/etc/systemd/system/python_camera_stream.service"
 NGINX_CONF="/etc/nginx/sites-available/default"
 
@@ -38,7 +38,7 @@ fi
 echo "🐍 [3/7] Creating new virtual environment (inheriting system packages)..."
 sudo -u "$REAL_USER" python3 -m venv --system-site-packages "$VENV_DIR"
 
-echo "🌐 [4/7] Installing Python web libraries (Bypassing RAM limits)..."
+echo "🌐 [4/7] Installing Python dependencies (bypassing RAM limits)..."
 
 # Upgrade pip first
 sudo -u "$REAL_USER" "$PYTHON_BIN" -m pip install --upgrade pip
@@ -48,7 +48,7 @@ PHYSICAL_TMP="$REPO_DIR/physical_tmp"
 sudo -u "$REAL_USER" mkdir -p "$PHYSICAL_TMP"
 
 # Install everything using the physical SD card for temp storage and disabling cache
-sudo -u "$REAL_USER" env TMPDIR="$PHYSICAL_TMP" "$PYTHON_BIN" -m pip install --no-cache-dir flask flask_restful opencv-python-headless
+sudo -u "$REAL_USER" env TMPDIR="$PHYSICAL_TMP" "$PYTHON_BIN" -m pip install --no-cache-dir -r "$REPO_DIR/requirements.txt"
 
 # Clean up the temporary folder
 sudo -u "$REAL_USER" rm -rf "$PHYSICAL_TMP"
@@ -188,14 +188,15 @@ echo "⚙️ Creating systemd service file..."
 
 cat <<EOF > "$SERVICE_FILE"
 [Unit]
-Description=My Python Script Service
+Description=Pi tank camera + shrimp detector
 After=multi-user.target network.target
 
 [Service]
 Type=simple
-User=root
+User=$REAL_USER
+SupplementaryGroups=video
 WorkingDirectory=$REPO_DIR
-ExecStart=$PYTHON_BIN $SCRIPT_PATH
+ExecStart=$PYTHON_BIN -u $SCRIPT_PATH
 ExecStartPre=/bin/sleep 10
 Restart=always
 
