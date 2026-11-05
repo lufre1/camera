@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -108,9 +109,13 @@ class WebTests(unittest.TestCase):
         self.assertEqual(r.get_json()["status"], "error")
 
     def test_model_switch_rejects_missing_file(self):
-        # Registered model, but the worktree has no weights: fail cleanly.
-        r = self.client.post("/api/switch_model",
-                             json={"model": state.DEFAULT_MODEL_NAME})
+        # Point the model lookup at an empty directory so the result does not
+        # depend on which weights happen to be present (the dev worktree has
+        # none, the live repo has the deployed model).
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(state, "REPO", tmp):
+            r = self.client.post("/api/switch_model",
+                                 json={"model": state.DEFAULT_MODEL_NAME})
         self.assertEqual(r.status_code, 400)
         self.assertIn("not found", r.get_json()["message"])
 
@@ -204,12 +209,13 @@ class WebTests(unittest.TestCase):
             self.assertEqual(r.status_code, 400)
 
     def test_label_annotate_requires_model_weights_on_disk(self):
-        with _TempDataset() as ds:
+        with _TempDataset() as ds, tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(state, "REPO", tmp):
             ds.add_frame("frame1.jpg")
             r = self.client.post("/api/label/annotate", json={
                 "name": "frame1.jpg", "model": state.DEFAULT_MODEL_NAME})
-            self.assertEqual(r.status_code, 400)
-            self.assertIn("not found", r.get_json()["message"])
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("not found", r.get_json()["message"])
 
     def test_eval_layers_validate_names(self):
         self.assertEqual(self.client.get(
