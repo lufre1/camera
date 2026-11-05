@@ -8,8 +8,8 @@ post-filter before matching. This makes the sweep fast (one model pass per
 image instead of one per threshold combo).
 
 Usage:
-    python3 sweep_conf.py --model shrimp_red_8x1.pt
-    python3 sweep_conf.py --model shrimp_red_8x1.pt /tmp/opencode/kaggle_out_latest/best.pt
+    python3 sweep_conf.py --model shrimp_snail_4tile_v2.pt
+    python3 sweep_conf.py --model shrimp_snail_4tile_v2.pt /tmp/opencode/kaggle_out_latest/best.pt
 """
 import argparse
 import glob
@@ -82,7 +82,7 @@ def main():
                     help="model path(s) to sweep")
     ap.add_argument("--images", default="shrimp_dataset/eval/images")
     ap.add_argument("--labels", default="shrimp_dataset/eval/labels")
-    ap.add_argument("--model-config", default="shrimp_red_416.pt",
+    ap.add_argument("--model-config", default="shrimp_snail_4tile_v2.pt",
                     help="tiling profile to evaluate at")
     args = ap.parse_args()
 

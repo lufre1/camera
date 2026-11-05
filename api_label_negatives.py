@@ -130,7 +130,7 @@ def list_negatives():
         samples = _get_negative_samples(limit=limit)
         # Compute suggested label from detection results (if any exist for this crop)
         sample_ids = {s["id"] for s in samples}
-        model_dir = BASE_DIR / "shrimp_tiled" / "models" / "shrimp_red_n.pt"
+        model_dir = BASE_DIR / "shrimp_snail_4tile_v2.pt"
 
         if model_dir.exists():
             import ultralytics
@@ -150,7 +150,7 @@ def list_negatives():
                     return ["unknown"]
 
                 img = PILImage.open(str(img_path))
-                crop_size = (512, 768)  # model tile size for shrimp_red_n
+                crop_size = (512, 768)  # legacy tile size kept for the crop helper
                 cropped = crop(img.crop(0, 0), 0, 0) if img.mode in ("RGBA", "P") else img
 
                 try:

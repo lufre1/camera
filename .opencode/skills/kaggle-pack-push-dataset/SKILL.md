@@ -17,7 +17,7 @@ Kaggle CLI: `/home/pi/cam/bin/kaggle`.
 
 2. Pack the dataset:
    `pack_dataset.py --model <profile-key> [--mine-negatives <detector>]`
-   - `--model` is a key of `shrimp_tiled.MODEL_CONFIGS` (e.g. `shrimp_red_416.pt`);
+   - `--model` is a key of `shrimp_tiled.MODEL_CONFIGS` (e.g. `shrimp_snail_4tile_v2.pt`);
      it sets the tile layout + resolution so training inputs match that model's
      inference. Default output `shrimp_in_domain_<stem>/`, Kaggle slug
      `shrimp-in-domain-<stem-with-hyphens>`.

@@ -145,81 +145,26 @@ CLASSES = 1         # number of classes the active model emits (1=shrimp only, 2
 CONF_OVERRIDE = None        # user-set class-0 (shrimp) threshold; None = use profile CONF_SHRIMP
 SNAIL_CONF_OVERRIDE = None  # user-set class-1 (snail) threshold; None = use profile CONF_SNAIL
 
-# ---------- Phase 1.3: per-model tiling config (2026-09-29) ----------
+# ---------- Phase 1.3: per-model tiling config ----------
 # Each shrimp model is trained on a specific tiling layout + resolution, and
 # inference must match training to behave as trained. The live stream selects
 # the model by filename, so tiling params are keyed by model name. set_config()
 # writes the active profile onto the module globals above, so detect_tiled /
-# update / _tiles / _conf_for work unchanged. The module-global defaults above
-# are the 416px profile (the forward path); eval/CLI/pack default to it.
+# update / _tiles / _conf_for work unchanged. Every entry point (stream
+# startup, eval/CLI/pack scripts) calls set_config() before inferring; the
+# module-global defaults above are only the pre-set_config initial values.
 #
-# Dedicated inference (2026-10-19): every fine-tuned tiled model ships
-# inference tailored to its training layout. Models whose geometry differs
-# from the generic path (e.g. the 4-tile profile's edge trim) get a named
-# detect function registered in DETECT_BY_MODEL; detect_for() dispatches to
-# it. The stateful live path (update()) applies the same profile (incl. TRIM)
-# via set_config(). Legacy models keep the generic detect_tiled() path.
+# 2026-11-05 model retirement: all legacy/8x2/4-tile-v1 weights were retired
+# after a full re-eval on the expanded eval split (class-0 F1 0.60-0.79, vs
+# 0.883 for the 4-tile v2). shrimp_snail_4tile_v2.pt is the only fine-tuned
+# model left; its registry entry below is also the default-profile fallback.
+#
+# Dedicated inference: a model whose geometry differs from the generic path
+# gets a named detect function registered in DETECT_BY_MODEL; detect_for()
+# dispatches to it. The stateful live path (update()) applies the same
+# profile (incl. TRIM) via set_config().
 MODEL_CONFIGS = {
-    # Legacy 6x1 model: trained at 6x1 @ IMGSZ 512 over the bottom-40% ROI
-    # (true to its training). 2026-10-25: restored from the 6x2/ROI-0.30
-    # config it had drifted to when the ROI was widened — the model was never
-    # retrained at that layout.
-    "shrimp_red_n.pt": dict(
-        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
-        TILE_COLS=6, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=512,
-        CONF_BY_SIZE=[(40, 0.22), (float("inf"), 0.25)],
-        MOTION_GATE_TINY_MAX=40,
-    ),
-    # Superseded 8x1 model (2026-09-29, v4): trained at 8x1 @ IMGSZ 416 over
-    # the bottom-40% ROI, 25% overlap. Replaced by shrimp_red_416.pt (8x2).
-    # Registry entry restored 2026-10-25 so eval runs it at its true layout
-    # (it was dropped when 8x2 became the default). Not a live-UI option.
-    "shrimp_red_8x1.pt": dict(
-        ROI_TL=(0.0, 0.60), ROI_BR=(1.0, 1.0),
-        TILE_COLS=8, TILE_ROWS=1, TILE_OVERLAP=0.10, IMGSZ=416,
-        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
-        MOTION_GATE_TINY_MAX=40,
-    ),
-    # 416px model: trained on random crops at the 8x2 tile scale @ IMGSZ 416
-    # (matches the live default). The 8x2 grid covers the full ROI
-    # (y=[0.30,1.0]) with 8 columns x 2 rows; training crops are the same
-    # native size so train/infer scale matches. Named by its per-crop network
-    # resolution (416px).
-    # CONF_BY_SIZE tuned 2026-09-30 via sweep_conf.py on the eval split:
-    # tiny<40 -> 0.25, else -> 0.15 (F1 0.704 -> 0.716).
-    "shrimp_red_416.pt": dict(
-        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
-        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
-        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
-        MOTION_GATE_TINY_MAX=40,
-    ),
-    # Two-class model (red_shrimp + snail contrast class), trained 2026-10-15
-    # on the same 8x2 @416 random-crop layout as shrimp_red_416.pt. Same
-    # tiling profile; the snail class (1) is a training-time contrast only —
-    # the live path filters to class 0 (see update()).
-    "shrimp_snail_416.pt": dict(
-        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
-        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
-        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
-        CLASSES=2, CONF_SNAIL=0.25,
-        MOTION_GATE_TINY_MAX=40,
-    ),
-    # 4-tile model (2026-10-19): 2x2 grid over the frame trimmed 10% on all
-    # four sides (center 80% = 2048x1152 at 2560x1440), tiles 1024x576 native
-    # @ IMGSZ 512. Trained from a FRESH yolo11n.pt (kernel
-    # lufre1/shrimp-yolo-finetune-4tile) on in-domain crops at this exact tile
-    # scale + the Roboflow shrimp pool. Dedicated inference:
-    # detect_snail_4tile() (see DETECT_BY_MODEL).
-    "shrimp_snail_4tile.pt": dict(
-        ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
-        TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=512,
-        TRIM=0.10,
-        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
-        CONF_SHRIMP=0.5,
-        CLASSES=2, CONF_SNAIL=0.25,
-        MOTION_GATE_TINY_MAX=40,
-    ),
-    # 4-tile v2 (2026-10-25): same 2x2 grid but the edge trim cut from 10% to
+    # 4-tile v2 (2026-10-25): same 2x2 grid as v1 but the edge trim cut from 10% to
     # 5% (the 10% border was excluding real shrimp) and IMGSZ raised 512 -> 640.
     # The smaller trim enlarges the native tiles (1024x576 -> 1152x648), which
     # at IMGSZ 512 would have SHRUNK the per-shrimp network resolution (scale
@@ -235,8 +180,19 @@ MODEL_CONFIGS = {
         CLASSES=2, CONF_SNAIL=0.25,
         MOTION_GATE_TINY_MAX=40,
     ),
+    # Snail annotator (1-class snail; the /label aid run by annotate_snails.py).
+    # Trained at the legacy 8x2 @ 416 layout — kept as its own entry so the
+    # annotator still runs at its true training layout now that the retired
+    # shrimp models' entries are gone. Not a shrimp model, not in the live UI.
+    "snail_annotator_416.pt": dict(
+        ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
+        TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        CONF_SHRIMP=0.25,
+        MOTION_GATE_TINY_MAX=40,
+    ),
 }
-DEFAULT_MODEL_CONFIG = "shrimp_red_416.pt"
+DEFAULT_MODEL_CONFIG = "shrimp_snail_4tile_v2.pt"
 
 
 def set_config(model_name):
@@ -489,15 +445,6 @@ def detect_tiled(model, img, on_tile=None, tile_indices=None):
                       on_tile=on_tile, tile_indices=tile_indices)
 
 
-def detect_snail_4tile(model, img, on_tile=None, tile_indices=None):
-    """Dedicated inference for shrimp_snail_4tile.pt: the frame trimmed 10% on
-    all four sides, a 2x2 grid over the trimmed frame, IMGSZ 512, and that
-    model's own conf ladder. Self-contained: always runs at this model's
-    training layout regardless of the active module-global profile."""
-    return _run_tiled(model, img, MODEL_CONFIGS["shrimp_snail_4tile.pt"],
-                      on_tile=on_tile, tile_indices=tile_indices)
-
-
 def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
     """Dedicated inference for shrimp_snail_4tile_v2.pt: the frame trimmed 5%
     on all four sides, a 2x2 grid over the trimmed frame, IMGSZ 640, and that
@@ -507,12 +454,11 @@ def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
                       on_tile=on_tile, tile_indices=tile_indices)
 
 
-# Dedicated per-model inference registry (2026-10-19): every fine-tuned tiled
-# model ships inference tailored to its training layout. Models with an entry
-# here are run through it by detect_for(); models without one use the generic
-# detect_tiled() at their set_config() profile.
+# Dedicated per-model inference registry: a model whose geometry differs from
+# the generic path has an entry here, and detect_for() dispatches to it;
+# models without one use the generic detect_tiled() at their set_config()
+# profile. (2026-11-05: only the 4-tile v2 model remains after retirement.)
 DETECT_BY_MODEL = {
-    "shrimp_snail_4tile.pt": detect_snail_4tile,
     "shrimp_snail_4tile_v2.pt": detect_snail_4tile_v2,
 }
 
@@ -855,8 +801,10 @@ if __name__ == "__main__":
     if img is None:
         print("cannot read", src)
         sys.exit(1)
-    model = YOLO("shrimp_red_n.pt")
-    ds = detect_tiled(model, img)
+    model_name = DEFAULT_MODEL_CONFIG
+    set_config(model_name)
+    model = YOLO(model_name)
+    ds = detect_for(model_name, model, img)
     print(f"detections: {len(ds)}")
     for d in ds:
         print(f"  conf={d[0]:.3f} cls={d[1]} xyxy=({int(d[2])},{int(d[3])})-({int(d[4])},{int(d[5])}) "

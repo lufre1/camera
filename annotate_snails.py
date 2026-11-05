@@ -133,8 +133,9 @@ def main():
     if not os.path.isfile(model_path):
         print(f"model not found: {model_path} (download the kernel output first)")
         return 1
-    # The snail model was trained at the 8x2 @416 layout (the default profile).
-    shrimp_tiled.set_config("shrimp_red_416.pt")
+    # The snail annotator was trained at the 8x2 @416 layout (its own registry
+    # entry; kept after the 2026-11-05 shrimp-model retirement).
+    shrimp_tiled.set_config("snail_annotator_416.pt")
     from ultralytics import YOLO
     model = YOLO(model_path)
 

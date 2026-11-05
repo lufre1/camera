@@ -24,7 +24,7 @@ Output (staging, git-ignored):
   <out>/<model_stem>/mined_report.json             (per-FP details for review)
 
 Usage:
-    python mine_hard_negatives.py --model shrimp_red_8x1.pt
+    python mine_hard_negatives.py --model shrimp_snail_4tile_v2.pt
 """
 import argparse
 import glob
@@ -76,15 +76,15 @@ def _best_iou(det_box, gt_boxes, det_cls):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="shrimp_red_n.pt",
+    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt",
                     help="model to mine with (detects the false positives). "
                          "Defaults to the current deployed model.")
     ap.add_argument("--tile-config", default=None,
                     help="tiling profile (a key of shrimp_tiled.MODEL_CONFIGS) to "
                          "tile at; defaults to --model. Use the TARGET model's "
-                         "profile (e.g. shrimp_red_416.pt) so mined tiles match "
-                         "the training layout even when mining with a different "
-                         "detection model.")
+                         "profile (e.g. shrimp_snail_4tile_v2.pt) so mined tiles "
+                         "match the training layout even when mining with a "
+                         "different detection model.")
     ap.add_argument("--source", default="labels",
                     help="which frames to mine: 'labels' = all labeled frames "
                          "(their negative tiles) + fully-negative frames")

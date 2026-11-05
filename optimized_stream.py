@@ -40,11 +40,11 @@ model_lock = Lock()
 shrimp_tiled.set_config(current_model_name)
 
 # --- Phase 1: shrimp tiled-detection state (see shrimp_tiled.py) ---
-SHRIMP_MODEL = "shrimp_red_416.pt"
-# Any model with a tiling profile in shrimp_tiled.MODEL_CONFIGS is a shrimp
-# model: the tiled worker + overlay run for it, and set_config() picks the
-# matching tiling layout. Kept as a set so adding a new shrimp model (e.g.
-# shrimp_red_416.pt) automatically activates the shrimp pipeline for it.
+SHRIMP_MODEL = "shrimp_snail_4tile_v2.pt"   # the only fine-tuned model since
+# the 2026-11-05 retirement. Any model with a tiling profile in
+# shrimp_tiled.MODEL_CONFIGS is a shrimp model: the tiled worker + overlay run
+# for it, and set_config() picks the matching tiling layout. Kept as a set so
+# adding a new shrimp model automatically activates the shrimp pipeline.
 SHRIMP_MODELS = set(shrimp_tiled.MODEL_CONFIGS.keys())
 SHRIMP_TILED_ENABLED = True
 SHRIMP_DETECT_INTERVAL = 0.0   # no sleep between passes (continuous inference);
@@ -100,8 +100,8 @@ LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
 _REPO = os.path.dirname(os.path.abspath(__file__))
 EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
-NEW_MODEL_PATH = "shrimp_red_416.pt"   # latest (deployed) model
-OLD_MODEL_PATH = "shrimp_red_n.pt"     # 2nd-most-recent (legacy 6x1@512)
+NEW_MODEL_PATH = "shrimp_snail_4tile_v2.pt"   # latest (deployed) fine-tuned model
+OLD_MODEL_PATH = "yolo11n.pt"                 # base weights (pre-fine-tune) as the "before" layer
 _eval_models = {}          # lazily loaded YOLO models for the eval layers,
                            # keyed by filename (shared by the old/new pickers)
 _eval_models_lock = Lock()
@@ -573,10 +573,6 @@ HTML_PAGE = """
                     <option value="yolo11n.pt">Nano (Fastest, Recommended)</option>
                     <option value="yolo11s.pt">Small (Slower)</option>
                     <option value="yolo11m.pt">Medium (Very Slow)</option>
-                    <option value="shrimp_red_n.pt">Shrimp (Red/Dwarf, Fine-tuned)</option>
-                    <option value="shrimp_red_416.pt">Shrimp 416px (Fine-tuned, random crops)</option>
-                    <option value="shrimp_snail_416.pt">Shrimp+Snail 416px (2-class, snail contrast)</option>
-                    <option value="shrimp_snail_4tile.pt">Shrimp+Snail 4-tile 512px (2x2, trimmed, from nano)</option>
                     <option value="shrimp_snail_4tile_v2.pt" selected>Shrimp+Snail 4-tile v2 640px (2x2, 5% trim)</option>
                 </select>
                 <button onclick="switchModel()">Load Model</button>
@@ -1285,8 +1281,7 @@ loadClips();
 loadQueue();
 
 // Annotate: run a selected model over the current frame and pre-fill the boxes.
-const ANN_MODELS = ['shrimp_red_416.pt', 'shrimp_snail_416.pt',
-                    'shrimp_snail_4tile.pt', 'shrimp_snail_4tile_v2.pt'];
+const ANN_MODELS = ['shrimp_snail_4tile_v2.pt'];
 const annModel = document.getElementById('annModel');
 annModel.innerHTML = ANN_MODELS.map(m =>
     '<option value="' + m + '">' + m + '</option>').join('');
@@ -1786,8 +1781,8 @@ async function init() {
             sel.appendChild(o);
         }
     }
-    selOld.value = models.includes('shrimp_red_n.pt') ? 'shrimp_red_n.pt' : (models[0] || '');
-    selNew.value = models.includes('shrimp_red_416.pt') ? 'shrimp_red_416.pt' : (models[0] || '');
+    selOld.value = models.includes('yolo11n.pt') ? 'yolo11n.pt' : (models[0] || '');
+    selNew.value = models.includes('shrimp_snail_4tile_v2.pt') ? 'shrimp_snail_4tile_v2.pt' : (models[0] || '');
     selOld.onchange = loadFrame;
     selNew.onchange = loadFrame;
     if (!frames.length) { document.getElementById('status').innerText = 'no eval frames'; return; }
@@ -2043,8 +2038,6 @@ def switch_model():
     new_model_name = data.get('model')
 
     if new_model_name in ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt",
-                          "shrimp_red_n.pt", "shrimp_red_416.pt",
-                          "shrimp_snail_416.pt", "shrimp_snail_4tile.pt",
                           "shrimp_snail_4tile_v2.pt"]:
         if not os.path.isfile(new_model_name):
             return jsonify({"status": "error",

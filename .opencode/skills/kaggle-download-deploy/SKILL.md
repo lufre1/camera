@@ -17,7 +17,7 @@ The live stream loads **bare filenames from the repo root**, so the deployed
      `--out-dir /tmp/opencode/kaggle_out_latest`, `--min-delta 0.0`,
      `--timeout 21600`.
    - What it does: evals the current model on `shrimp_dataset/eval/`
-     (profile `shrimp_red_416.pt`) -> polls `kaggle kernels status` ->
+     (profile `shrimp_snail_4tile_v2.pt`) -> polls `kaggle kernels status` ->
      `kaggle kernels output` -> locates `best.pt` -> evals the new model ->
      deploys ONLY if new F1 > baseline F1 + `--min-delta` (backs up the old
      weights to `<name>.pt.bak`, copies, `sudo systemctl restart

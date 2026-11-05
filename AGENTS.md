@@ -5,10 +5,9 @@ Raspberry Pi 5 tank camera: Flask MJPEG stream (`optimized_stream.py`, systemd
 (`shrimp_tiled.py`: tiled inference + motion gate + static-FP registry),
 labeling via the `/label` page, and a Kaggle fine-tune loop (kernel
 `lufre1/shrimp-yolo-finetune-v2`, source `notebooks/shrimp/push_v2/`).
-The 2-class fine-tune (base weights `lufre1/shrimp-weights-416`, data
-`lufre1/shrimp-in-domain-shrimp-snail-416`) is trained: dataset pushed, kernel
-v20 COMPLETE 2026-10-16 (mAP50 0.966). Weights deployed as
-`shrimp_snail_416.pt` (manual, eval gate bypassed — see model registry).
+The live detection model is `shrimp_snail_4tile_v2.pt` (2-class, 2x2 @ 640 over
+the 5%-trimmed frame; the only fine-tuned model left after the 2026-11-05
+retirement — see model registry).
 
 ## Environment
 
@@ -30,46 +29,54 @@ matching one instead of re-deriving steps: `kaggle-pack-push-dataset`,
 Running a model at a layout/resolution it wasn't trained at silently degrades
 detection.
 
-- `shrimp_red_n.pt` — legacy, 6x1 @ 512 (bottom-40% ROI; restored to its true
-  training layout 2026-10-25 — it had drifted to 6x2/ROI-0.30 when the ROI was
-  widened, without a retrain)
-- `shrimp_red_8x1.pt` — superseded 8x1 @ 416 (bottom-40% ROI). Registry entry
-  for eval only; not a live-UI option.
-- `shrimp_red_416.pt` — **default**, 8x2 @ 416
-- `shrimp_snail_416.pt` — 2-class (0=red_shrimp, 1=snail), 8x2 @ 416. Snail is
-  a training-time contrast class; the live path publishes class 0 only.
-  Trained 2026-10-16 (kernel v20, mAP50 0.966) and deployed manually the same
-  day — the eval gate declined (class-0 F1 0.829 vs baseline 0.836) and the
-  user chose to bypass it. `shrimp_weights_416/best.pt` is the 1-class BASE
-  weights (copy of `shrimp_red_416.pt`), NOT 2-class output. Switching to it
-  fails.
-- `shrimp_snail_4tile.pt` — 2-class (0=red_shrimp, 1=snail), **2x2 @ 512 over
-  the frame trimmed 10% on all four sides** (tiles 1024x576 native), trained
-  from a FRESH `yolo11n.pt` (kernel `lufre1/shrimp-yolo-finetune-4tile`,
-  dataset `lufre1/shrimp-in-domain-shrimp-snail-4tile`). Dedicated inference
-  `detect_snail_4tile()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
-   Trained + deployed 2026-10-19 (val mAP50 0.860; held-out class-0 F1 0.847,
-   best 2-class; ~0.9s/pass vs ~2s for the 8x2 models). Selectable in the UI,
-   not the default. The snail class fires many boxes (eval GT is sparse); the
-   live path publishes class 0 only.
-- `shrimp_snail_4tile_v2.pt` — 2-class (0=red_shrimp, 1=snail), **2x2 @ 640
-   over the frame trimmed 5% on all four sides** (tiles 1152x648 native),
-   trained from a FRESH `yolo11n.pt` (kernel
-   `lufre1/shrimp-yolo-finetune-4tile-v2`, dataset
-   `lufre1/shrimp-in-domain-shrimp-snail-4tile-v2`). Dedicated inference
-   `detect_snail_4tile_v2()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
-   Trained + deployed 2026-10-26. Supersedes `shrimp_snail_4tile.pt`: v1's
-   misses were near-misses (boxes ~29% too tall, IoU 0.38-0.50 with the label)
-   from low per-shrimp resolution, and the 10% trim excluded border shrimp.
-   v2 cuts the trim to 5% and raises IMGSZ 512->640 so the larger tiles keep a
-   HIGHER network resolution (letterbox scale 0.556 vs 0.500). Held-out
-   class-0 F1 0.880 at its own profile (0.887 restricted to v1's 10%-trim
-   region, vs v1's 0.847 there). ~1.1s/pass on the Pi 5 CPU. Selectable in the
-   UI, not the default. Live path publishes class 0 only.
+**2026-11-05 retirement — one live model remains:**
+
+- `shrimp_snail_4tile_v2.pt` — **the only fine-tuned model, live default**.
+  2-class (0=red_shrimp, 1=snail), **2x2 @ 640 over the frame trimmed 5% on
+  all four sides** (tiles 1152x648 native), trained from a FRESH `yolo11n.pt`
+  (kernel `lufre1/shrimp-yolo-finetune-4tile-v2`, dataset
+  `lufre1/shrimp-in-domain-shrimp-snail-4tile-v2`). Dedicated inference
+  `detect_snail_4tile_v2()` (registered in `shrimp_tiled.DETECT_BY_MODEL`).
+  Trained + deployed 2026-10-26; ~1.1s/pass on the Pi 5 CPU; live path
+  publishes class 0 only (snail is a training-time contrast class).
+  Class-0 F1 **0.883** (P 0.914 / R 0.855, TP159 FP15 FN27) on the 55-frame
+  eval split as of 2026-11-05 (200 shrimp GT; ±0.03 noise, only >0.02 deltas
+  count).
+- Retired 2026-11-05 (files deleted, registry entries removed, out of the UI
+  and `switch_model()` allowed list) after re-eval on the expanded eval split —
+  class-0 F1: `shrimp_red_n.pt` 0.602, `shrimp_red_8x1.pt` 0.727,
+  `shrimp_snail_416.pt` 0.743, `shrimp_red_416.pt` 0.789,
+  `shrimp_snail_4tile.pt` 0.765, plus unregistered variants
+  `shrimp_snail_4tile_v3.pt` 0.860 / `v3b` 0.873 / `v2s` (yolo11s) 0.872 — all
+  within noise of v2 or worse, none faster. `snail_annotator_416_v2.pt`
+  (old /label aid) also deleted; `snail_annotator_416.pt` stays for `/label`.
+  Base `yolo11*.pt` stay (training initializers + base-model UI options).
 - `set_config(model_name)` applies a profile to module globals; unknown names
-  fall back to the default with a warning. `SHRIMP_MODELS` = registry keys.
+  fall back to the default (`DEFAULT_MODEL_CONFIG` = `shrimp_snail_4tile_v2.pt`)
+  with a warning. `SHRIMP_MODELS` = registry keys.
 - Adding a model: registry entry + `switch_model()` allowed list + dropdown
   `<option>` in `optimized_stream.py` (see `add-model-to-dashboard` skill).
+
+### Measured dead ends (2026-11-04, v2 profile, 55-frame eval, class-0 F1)
+
+Baseline `shrimp_snail_4tile_v2.pt` = 0.870 (P 0.902 / R 0.840, TP157 FP17
+FN30; ±0.03 on 178 GT, so only >0.02 deltas count). Three training-side
+variants were run on the repacked class-balanced dataset (Kaggle v3, 4838
+train crops, 84% containing a shrimp, +50 mined negatives) and **none
+deployed** — do not repeat them:
+
+- continuation from v2 weights, lr0=0.002, 60 ep -> F1 0.857. val mAP50
+  PEAKED at epoch 8 (0.8807) then fell to 0.8652: 0.002 walks a converged
+  model off its optimum.
+- same, lr0=0.0005, 25 ep -> F1 0.871 (P 0.917 / R 0.829). Precision up,
+  recall down, net wash.
+- fresh yolo11s, 100 ep -> F1 0.864 at ~2x CPU cost/pass. Capacity is NOT
+  the limiter (nor resolution: IMGSZ 768/896 gave 0.871/0.872).
+
+FNs stay concentrated in small boxes (per tile column ~20 at 40-80 px,
+7-16 at <40 px) with FP flat at 14-17 across all variants. The next real
+gain has to come from more labeled tank frames, not from crop balance,
+init, capacity, resolution, or conf.
 
 ## Dedicated inference convention (2026-10-19)
 
@@ -81,8 +88,10 @@ it (eval/mining/CLI use `detect_for`). The stateful live path (`update()`,
 `focus_tile_indices`) applies the same profile — including the new `TRIM`
 field (fraction cut from each frame edge before ROI+tiling) — via
 `set_config()`. `effective_roi_frame()` returns the detectable region as frame
-fractions (trim∘ROI) for eval GT exclusion. Legacy models keep the generic
-`detect_tiled()` path (TRIM=0).
+fractions (trim∘ROI) for eval GT exclusion. (2026-11-05: after retirement the
+only fine-tuned model is the 4-tile v2, which uses its dedicated path; models
+without a DETECT_BY_MODEL entry run the generic `detect_tiled()` at their
+set_config() profile, TRIM=0 unless the profile sets it.)
 
 ## Dataset: 2-class random crops
 
@@ -90,8 +99,12 @@ fractions (trim∘ROI) for eval GT exclusion. Legacy models keep the generic
   = negative crop.
 - `pack_dataset.py --model <profile> [--mine-negatives <detector>]
   [--carve-eval]`: random crops at the profile's tile scale (resized to
-  IMGSZ), 90% anchored on a box (shrimp or snail), 10% empty background.
-  `CROPS_PER_FRAME=8`, `POSITIVE_P=0.90`. Output `shrimp_in_domain_<stem>/`,
+  IMGSZ), 90% anchored on a box, 10% empty background. Anchors are
+  class-balanced: `SHRIMP_ANCHOR_P=0.80` (a shrimp box when the frame has one,
+  else any box) because labels are ~73% snail and uniform anchoring spent 40%
+  of the crop budget on shrimp-free crops. `CROPS_PER_FRAME=12`,
+  `POSITIVE_P=0.90`; measured effect 60% -> 84% of crops containing a shrimp.
+  Output `shrimp_in_domain_<stem>/`,
   Kaggle slug `shrimp-in-domain-<stem-hyphenated>`. Val must contain both
   classes.
 - `mine_hard_negatives.py --model <detector> --tile-config <profile>`: the

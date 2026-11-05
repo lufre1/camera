@@ -24,7 +24,7 @@ from ultralytics import YOLO
 import shrimp_tiled
 
 ROOT = "shrimp_dataset"
-MODEL = "shrimp_red_416.pt"
+MODEL = "shrimp_snail_4tile_v2.pt"
 SWEEP = [0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70, 0.80]
 IOU_MATCH = 0.5
 REVIEW_DIR = f"{ROOT}/label_review"

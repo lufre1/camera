@@ -4,7 +4,7 @@
 # hard-negative crops into every labeled frame.
 #
 # Usage: ./scripts/infer_with_negatives.sh [--model <path>] [N_IMAGES]
-#   --model      path to a YOLO model (default: shrimp_tiled/models/shrimp_red_n.pt)
+#   --model      path to a YOLO model (default: shrimp_snail_4tile_v2.pt)
 #   N_IMAGES     number of frames to process per run (default 100)
 #
 # This script runs inference in two modes simultaneously:
@@ -22,12 +22,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="/home/pi/Desktop/camera"
 
-MODEL_PATH="${1:-$BASE_DIR/shrimp_tiled/models/shrimp_red_n.pt}"
+MODEL_PATH="${1:-$BASE_DIR/shrimp_snail_4tile_v2.pt}"
 N_IMAGES="${2:-100}"
 
 # Default model path if none is provided.
 if [[ -z "$MODEL_PATH" ]]; then
-    MODEL_PATH="$BASE_DIR/shrimp_tiled/models/shrimp_red_n.pt"
+    MODEL_PATH="$BASE_DIR/shrimp_snail_4tile_v2.pt"
 fi
 
 # ---------------------------------------------------------------------------

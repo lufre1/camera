@@ -2,7 +2,7 @@
 """Auto-deploy pipeline for the shrimp YOLO fine-tune kernel.
 
 Steps:
-  A. Eval the currently deployed model (shrimp_red_n.pt) on the held-out
+  A. Eval the currently deployed model (shrimp_snail_4tile_v2.pt) on the held-out
      set (shrimp_dataset/eval/) -> baseline precision/recall/F1.
   B. Poll `kaggle kernels status <kernel>` every 60s (timeout --timeout,
      default 21600s) until
@@ -27,12 +27,13 @@ from datetime import datetime
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 KAGGLE = "/home/pi/cam/bin/kaggle"
-MODEL = os.path.join(REPO, "shrimp_red_416.pt")
+MODEL = os.path.join(REPO, "shrimp_snail_4tile_v2.pt")
 BACKUP = MODEL + ".bak"
 # Tiling profile to evaluate BOTH the baseline and the new model at. The new
-# model is trained at the 416px profile, so the baseline must be evaluated at the
-# same profile for an apples-to-apples F1 comparison (not the legacy 6x1).
-MODEL_CONFIG = "shrimp_red_416.pt"
+# model is trained at the 4-tile v2 profile (2x2 @ 640, 5% trim), so the
+# baseline must be evaluated at the same profile for an apples-to-apples
+# F1 comparison.
+MODEL_CONFIG = "shrimp_snail_4tile_v2.pt"
 EVAL_IMAGES = os.path.join(REPO, "shrimp_dataset", "eval", "images")
 EVAL_LABELS = os.path.join(REPO, "shrimp_dataset", "eval", "labels")
 DIAG = os.path.join(REPO, "auto_deploy_diag.txt")
@@ -114,8 +115,7 @@ def main() -> int:
                     help="max seconds to wait for kernel completion (default 21600 = 6h)")
     ap.add_argument("--model-out", default=MODEL,
                     help="destination filename for the deployed best.pt "
-                         "(default: shrimp_red_n.pt; use shrimp_red_416.pt to "
-                         "deploy the new 416px model as a separate file)")
+                         "(default: the deployed shrimp_snail_4tile_v2.pt)")
     args = ap.parse_args()
 
     model_out = args.model_out

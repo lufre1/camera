@@ -12,7 +12,7 @@ service restarted.
 ## Runbook
 
 1. `shrimp_tiled.py` — add an entry to `MODEL_CONFIGS` (near line 143).
-   Key = the bare filename (e.g. `shrimp_red_416.pt`). All 8 fields, at the
+   Key = the bare filename (e.g. `shrimp_snail_4tile_v2.pt`). All 8 fields, at the
    layout/resolution the model was TRAINED at:
    `ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP, IMGSZ, CONF_BY_SIZE,
    MOTION_GATE_TINY_MAX`.

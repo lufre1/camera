@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack a 1-class snail dataset for the bootstrap annotator.
 
-The main 2-class model (shrimp_snail_416.pt) never learned the snail class:
+The main 2-class model never learned the snail class:
 snails are ~2.4% of training instances and the val split had zero snails. This
 script builds a dedicated 1-class snail dataset (class 0 = snail) from the
 existing hand-labeled snail boxes, to train a snail-only detector that can
@@ -158,7 +158,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--push", action="store_true",
                     help="push the dataset to Kaggle with the kaggle CLI")
-    ap.add_argument("--model", default="shrimp_red_416.pt",
+    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt",
                     help="tiling profile (a key of shrimp_tiled.MODEL_CONFIGS)")
     ap.add_argument("--refined-list", default=None, metavar="FILE",
                     help="one frame stem per line; only these frames provide "

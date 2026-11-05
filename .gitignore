@@ -3,10 +3,7 @@ __pycache__/
 .env.*
 yolo*
 # local Kaggle push scratch (contains injected secrets) - never commit
-notebooks/shrimp/push/
-notebooks/shrimp/push_v2/
-notebooks/shrimp/push_snail/
-notebooks/shrimp/push_4tile/
+notebooks/shrimp/push*
 
 # Model weights
 *.pt
@@ -45,6 +42,7 @@ shrimp-yolo-finetune-v2.log
 auto_deploy_diag.txt
 
 # Backup files
+*.bak
 *.bak-orig
 *.bak-*
 

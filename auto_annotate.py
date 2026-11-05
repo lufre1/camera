@@ -28,7 +28,7 @@ from ultralytics import YOLO
 import shrimp_tiled
 
 ROOT = "shrimp_dataset"
-MODEL = "shrimp_red_416.pt"
+MODEL = "shrimp_snail_4tile_v2.pt"
 
 
 def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int,

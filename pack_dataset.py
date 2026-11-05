@@ -3,7 +3,8 @@
 
 Reads shrimp_dataset/raw/*.jpg + shrimp_dataset/labels/*.txt (label with no
 valid lines = negative), crops each frame to the detection ROI and samples
-random crops (90% anchored on a shrimp, 10% empty background) at the same
+random crops (90% anchored on a box, class-balanced toward shrimp; 10% empty
+background) at the same
 native size as the live tiler's tiles (shrimp_tiled._tiles: 8x2) at the
 inference resolution, re-projecting labels into crop coordinates. Splits
 80/20 stratified on (illumination modality x positive/negative) so the val
@@ -15,7 +16,7 @@ Usage:
     python3 pack_dataset.py                 # dry run: build folder, print next steps
     python3 pack_dataset.py --carve-eval    # first hold out 10% (both classes) into shrimp_dataset/eval/
     python3 pack_dataset.py --push          # also `kaggle datasets create -p shrimp_in_domain`
-    python3 pack_dataset.py --weights       # also package shrimp_red_n.pt as best.pt dataset
+    python3 pack_dataset.py --weights       # also package the deployed model as best.pt dataset
                                             # (second Kaggle dataset the v2 training script needs)
 
 Refuses to pack with fewer than 20 positive (shrimp) frames.
@@ -56,9 +57,16 @@ KAGGLE = "/home/pi/cam/bin/kaggle"
 # dimensions for the active model config (e.g. 8x2 @416 over ROI y=[0.30,1.0]
 # -> 320x504 native ROI px; 2x2 @512 over the 10%-trimmed frame -> 1024x576),
 # resized to TARGET for the network.
-CROPS_PER_FRAME = 8          # random crops sampled per labeled frame
-POSITIVE_P = 0.90            # probability a sampled crop is anchored on a shrimp
+CROPS_PER_FRAME = 12         # random crops sampled per labeled frame
+POSITIVE_P = 0.90            # probability a sampled crop is anchored on a box
                              # (the remaining 0.10 are empty background crops)
+SHRIMP_ANCHOR_P = 0.80       # among positive crops, probability the anchor is a
+                             # SHRIMP box when the frame has one. Labels are
+                             # ~73% snail and uniform anchoring spent 40% of
+                             # all crops on shrimp-free tiles (2026-11-04:
+                             # 1120/3192 snail-only), so most of the crop
+                             # budget now trains class 0. Snail-anchored crops
+                             # still supply the contrast class.
 CROP_JITTER = 0.15           # fraction of crop size to jitter a positive crop
                              # around its anchor box (keeps the box fully inside)
 
@@ -244,9 +252,15 @@ def _sample_crops(img, label_path, rng):
     out = []
     for _ in range(CROPS_PER_FRAME):
         if boxes and rng.random() < POSITIVE_P:
-            # Positive: anchor on a random box (shrimp or snail), jitter so it
-            # stays inside. Snail-anchored crops give the model snail positives.
-            _cls, bx1, by1, bx2, by2 = boxes[rng.randrange(len(boxes))]
+            # Positive: class-balanced anchor. Prefer a shrimp box (the primary
+            # class) when the frame has one, otherwise any box; snail-anchored
+            # crops still give the model its contrast-class positives.
+            shrimp_boxes = [b for b in boxes if b[0] == 0]
+            if shrimp_boxes and rng.random() < SHRIMP_ANCHOR_P:
+                anchor = shrimp_boxes[rng.randrange(len(shrimp_boxes))]
+            else:
+                anchor = boxes[rng.randrange(len(boxes))]
+            _cls, bx1, by1, bx2, by2 = anchor
             bcx, bcy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
             jx = cw * CROP_JITTER
             jy = ch * CROP_JITTER
@@ -269,7 +283,7 @@ def build(items, out=OUT, dataset_id="shrimp-in-domain",
           title="Shrimp In-Domain (tank wide-shot, tiled)",
           desc=("In-domain frames from the tank camera, cropped to the "
                 "detection ROI and sampled as random crops (90% anchored on a "
-                "shrimp, 10% empty background) at the 8x2 tile scale at the "
+                "box, 10% empty background) at the 8x2 tile scale at the "
                 "inference resolution. YOLO "
                 "class 0 = red_shrimp; empty label file = negative crop "
                 "(no shrimp)."),
@@ -433,14 +447,14 @@ def push(folder, meta_id, notes=None):
 def package_weights():
     """Package the current deployed model as the weights dataset the v2 script
     fine-tunes from (a Kaggle dataset containing best.pt)."""
-    src = os.path.join(ROOT, "shrimp_red_n.pt")
+    src = os.path.join(ROOT, "shrimp_snail_4tile_v2.pt")
     if not os.path.isfile(src):
         print(f"no {src} to package")
         return
     os.makedirs(WEIGHTS_OUT, exist_ok=True)
     shutil.copy(src, os.path.join(WEIGHTS_OUT, "best.pt"))
     meta = {
-        "title": "Shrimp Weights (shrimp_red_n)",
+        "title": "Shrimp Weights (shrimp_snail_4tile_v2)",
         "id": f"{kaggle_user()}/shrimp-weights-v1",
         "version": 1,
         "dataset_type": "dataset",
@@ -466,12 +480,12 @@ def main():
     ap.add_argument("--push", action="store_true",
                     help="push the dataset(s) to Kaggle with the kaggle CLI")
     ap.add_argument("--weights", action="store_true",
-                    help="also package shrimp_red_n.pt as the v1-weights dataset")
-    ap.add_argument("--model", default="shrimp_red_416.pt",
+                    help="also package the deployed model as the weights dataset")
+    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt",
                     help="model whose tiling profile to pack for (a key of "
                          "shrimp_tiled.MODEL_CONFIGS); sets the tile layout + "
                          "resolution so training inputs match that model's "
-                         "inference. Default: shrimp_red_416.pt (416px).")
+                         "inference. Default: shrimp_snail_4tile_v2.pt (4-tile v2).")
     ap.add_argument("--out", default=None,
                     help="output folder for the packed dataset (default: "
                          "shrimp_in_domain_<model-stem>)")
@@ -491,8 +505,9 @@ def main():
     dataset_id = f"shrimp-in-domain-{model_stem.replace('_', '-')}"
     title = f"Shrimp In-Domain ({model_stem}, tiled)"
     desc = (f"In-domain frames from the tank camera, cropped to the detection "
-            f"ROI and sampled as random crops (90% anchored on a shrimp or "
-            f"snail, 10% empty background) at the live tiler's tile scale "
+            f"ROI and sampled as random crops (90% anchored on a box, "
+            f"class-balanced toward shrimp, 10% empty background) at the live "
+            f"tiler's tile scale "
             f"({shrimp_tiled.TILE_COLS}x{shrimp_tiled.TILE_ROWS}, "
             f"{int(shrimp_tiled.TILE_OVERLAP * 100)}% overlap) at the inference "
             f"resolution ({shrimp_tiled.IMGSZ}). YOLO class 0 = red_shrimp, "

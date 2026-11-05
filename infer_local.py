@@ -5,12 +5,12 @@ Usage:
     python infer_local.py <image_path> [output_path]
 
 Writes an annotated copy of the input and prints detections (class/conf/bbox).
-Requires shrimp_red_n.pt in this directory (the Kaggle-trained best.pt).
+Requires shrimp_snail_4tile_v2.pt in this directory (the deployed fine-tune).
 """
 import os
 import sys
 
-MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shrimp_red_n.pt")
+MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shrimp_snail_4tile_v2.pt")
 IMGSZ = 320
 
 
@@ -29,7 +29,7 @@ def main() -> int:
         return 1
     out = sys.argv[2] if len(sys.argv) > 2 else _default_out(src)
     if not os.path.exists(MODEL):
-        print(f"Model not found: {MODEL} (place the Kaggle best.pt here as shrimp_red_n.pt)")
+        print(f"Model not found: {MODEL} (place the deployed best.pt here as shrimp_snail_4tile_v2.pt)")
         return 1
 
     from ultralytics import YOLO

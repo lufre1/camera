@@ -8,7 +8,7 @@ precision/recall/F1.
 
 Usage:
     python eval_against_labels.py --model best.pt
-    python eval_against_labels.py --model shrimp_red_n.pt \
+    python eval_against_labels.py --model shrimp_snail_4tile_v2.pt \
         --images shrimp_dataset/eval/images --labels shrimp_dataset/eval/labels
 """
 import argparse
@@ -98,7 +98,7 @@ def tile_col_of(cx, W):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--model", default="shrimp_red_n.pt")
+    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt")
     ap.add_argument("--images", default="shrimp_dataset/eval/images")
     ap.add_argument("--labels", default="shrimp_dataset/eval/labels")
     ap.add_argument("--roi", type=float, nargs=4,
