@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Label Shrimp</title>
+    <link rel="stylesheet" href="/static/theme.css">
+    <style>
+        .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+        button:disabled { opacity: .5; cursor: wait; }
+        .primary { background: #28a745; color: white; }
+        .warn { background: #6c757d; color: white; }
+        .danger { background: #dc3545; color: white; }
+        .size { background: #343a46; color: #fff; }
+        .preset.active { outline: 3px solid #ffc107; }
+        #overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+        #progress { height: 10px; background: #343a46; border-radius: 5px; overflow: hidden; width: 320px; }
+        #progress > div { height: 100%; background: #28a745; width: 0%; transition: width .3s; }
+        kbd { background: #343a46; padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+        #hint { font-size: 13px; color: #889; }
+        code { background: #2a2a33; padding: 1px 5px; border-radius: 4px; }
+    </style>
+</head>
+<body data-initial-clip="{{ initial_clip }}">
+    <h2>🦐 Label Shrimp <a href="/">← Dashboard</a></h2>
+    <div class="bar">
+        <div id="progress"><div id="progressBar"></div></div>
+        <span id="status">loading…</span>
+    </div>
+    <div class="bar">
+        <label for="clipSel" style="font-size:13px;color:#9aa">Label set:</label>
+        <select id="clipSel" style="padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+            <option value="">Default (in-domain raw)</option>
+        </select>
+        <button class="size" id="btnReload">↻ Reload</button>
+        <button class="size" id="btnMode" style="background:#6f42c1;color:#fff;">Review labeled</button>
+        <label style="font-size:13px;color:#9aa;margin-left:8px"><input type="checkbox" id="chkSnails"> 🐌 with snails</label>
+    </div>
+    <div class="bar">
+        <label for="annModel" style="font-size:13px;color:#9aa">Annotate model:</label>
+        <select id="annModel" style="padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none"></select>
+        <label for="annConfShrimp" style="font-size:13px;color:#9aa">Shrimp conf:</label>
+        <input id="annConfShrimp" type="number" min="0" max="1" step="0.05" style="width:64px;padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+        <label for="annConfSnail" style="font-size:13px;color:#9aa">Snail conf:</label>
+        <input id="annConfSnail" type="number" min="0" max="1" step="0.05" style="width:64px;padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+        <button class="primary" id="btnAnnotate">🧠 Annotate</button>
+    </div>
+    <div class="bar">
+        <button class="nav" id="btnPrev">← Prev</button>
+        <button class="nav" id="btnNext">Next →</button>
+        <button class="primary" id="btnSave">💾 Save (Enter)</button>
+        <button class="warn" id="btnSkip">⏭ Skip — no shrimp (S)</button>
+        <button class="warn" id="btnUndo">↩ Undo (U)</button>
+        <button class="danger" id="btnClear">Clear (C)</button>
+        <button id="btnClass" style="background:#ff3b30;color:#fff;">🦐 Shrimp (0)</button>
+        <button id="btnCapture">📷 Capture new frame</button>
+        <button id="btnCapture5">📷 Capture 5 (burst)</button>
+        <span style="margin-left:12px">Box size:</span>
+        <button class="size preset" data-w="120" data-h="70">S 120×70</button>
+        <button class="size preset active" data-w="200" data-h="110">M 200×110</button>
+        <button class="size preset" data-w="320" data-h="160">L 320×160</button>
+        <button class="size" id="btnGrow">+10</button>
+        <button class="size" id="btnShrink">−10</button>
+        <span id="sizeLabel" style="font-size:13px;color:#9aa"></span>
+    </div>
+    <div id="stage">
+        <img id="frame" alt="" crossorigin="anonymous">
+        <canvas id="overlay"></canvas>
+    </div>
+    <p id="hint">
+        Click the shrimp to drop a box of the chosen size (point mode) · click-drag to draw an exact
+        rectangle · click a box's × to delete just that one · <kbd>U</kbd> undo · <kbd>C</kbd> clear ·
+        <kbd>T</kbd> toggle class (shrimp/snail) · <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save ·
+        <kbd>←</kbd>/<kbd>→</kbd> prev/next · "Review labeled" to correct already-labeled frames ·
+        "Annotate" runs the selected model over the current frame to pre-fill boxes
+    </p>
+    <div id="done" style="display:none">
+        <h3>Queue empty 🎉</h3>
+        <p id="doneStats"></p>
+        <p>Next step on the Pi: <code>python3 pack_dataset.py</code> (adds <code>--carve-eval</code>
+        before the first train to hold out 10%), then <code>--push</code> to Kaggle and run the
+        fine-tune (see handoff notes in the repo).</p>
+    </div>
+<script src="/static/label.js"></script>
+</body>
+</html>

@@ -38,4 +38,5 @@ The live stream loads **bare filenames from the repo root**, so the deployed
 ## Next step
 
 If the new model is not yet selectable in the UI, use the
-`add-model-to-dashboard` skill (MODEL_CONFIGS + switch_model list + dropdown).
+`add-model-to-dashboard` skill (MODEL_CONFIGS + `MODEL_LABELS`; the switch
+allowed list and dropdown are derived).
