@@ -33,9 +33,23 @@ def maybe_collect(img):
         print(f"[collector] {e}", flush=True)
 
 
+def _merge_partial(prev, partial):
+    """Union of the last published boxes and a mid-pass partial: the partial's
+    boxes win on overlap (IoU >= TRACK_IOU); previous boxes the partial does
+    not cover (tiles not inferred yet this pass, or not inferred at all on a
+    focused pass) survive, so the visible set never shrinks mid-pass. The
+    pass-end gated+tracked result still replaces everything atomically."""
+    merged = [list(d) for d in partial]
+    for p in prev:
+        if not any(shrimp_tiled._iou(p[2:6], q[2:6]) >= shrimp_tiled.TRACK_IOU
+                   for q in partial):
+            merged.append(list(p))
+    return merged
+
+
 def _publish_partial(partial):
     with state.shrimp_dets_lock:
-        state.shrimp_dets = partial
+        state.shrimp_dets = _merge_partial(state.shrimp_dets, partial)
         state.shrimp_last_update = time.time()
 
 

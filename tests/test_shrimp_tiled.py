@@ -127,6 +127,116 @@ class TilingTests(unittest.TestCase):
             st.update(st.new_state(), model, img)
         fn.assert_not_called()
 
+    def test_static_box_never_reaches_partials_after_warmup(self):
+        # Identical frames => zero motion; a 60px-min-side box is gated as
+        # static once past warm-up and must not appear in any on_tile partial.
+        # Frame sized like the real stream so MAX_BOX_W_FRAC/MAX_BOX_FRAC
+        # don't drop the 60px box before the gate.
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        model = FakeModel(boxes=[((10, 10, 70, 70), 0.9, 0)])
+        state = st.new_state()
+        per_pass = []
+        for _ in range(st.GATE_WARMUP_PASSES + 2):
+            captured = []
+            out = st.update(state, model, img, on_tile=captured.append)
+            per_pass.append((captured, out))
+        # During warm-up the gate is skipped: the box is visible.
+        for captured, out in per_pass[:st.GATE_WARMUP_PASSES]:
+            self.assertTrue(any(captured))
+            self.assertTrue(out)
+        # After warm-up: no partial and no final box, and the rejection is
+        # recorded (counting toward the static-FP registry).
+        for captured, out in per_pass[st.GATE_WARMUP_PASSES:]:
+            for part in captured:
+                self.assertEqual(part, [])
+            self.assertEqual(out, [])
+        self.assertTrue(any(r[7] == "static" for r in state["rejected"]))
+        self.assertTrue(state["registry"])
+
+    def test_moving_box_still_reaches_partials_after_warmup(self):
+        model = FakeModel(boxes=[((10, 10, 70, 70), 0.9, 0)])
+        state = st.new_state()
+        dark = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for _ in range(st.GATE_WARMUP_PASSES):
+            st.update(state, model, dark)
+        moving = dark.copy()
+        # Tile-0 box lands at frame (74,46)-(134,106) for the default 2x2
+        # trimmed profile on a 1280x720 frame; make that region change.
+        moving[46:106, 74:134] = 255
+        captured = []
+        out = st.update(state, model, moving, on_tile=captured.append)
+        self.assertTrue(any(captured))
+        self.assertTrue(out)
+
+
+class TrackerTests(unittest.TestCase):
+    def test_hold_expires_by_wall_clock_not_pass_count(self):
+        tr = st.new_track_state()
+        det = [0.9, 0, 10, 10, 50, 50]
+        out = st.track_update(tr, [det], now=1000.0)
+        self.assertEqual(len(out), 1)
+        # One empty pass within the hold window: the last box is re-drawn.
+        out = st.track_update(tr, [], now=1001.0)
+        self.assertEqual(out, [[0.9, 0, 10, 10, 50, 50]])
+        # Many fast (focused) passes are still held while inside TRACK_HOLD_S:
+        # the old pass-count hold would have dropped the track after 2.
+        for k in range(2, 9):  # 8 passes within 2.4 s
+            out = st.track_update(tr, [], now=1000.0 + 0.3 * k)
+            self.assertEqual(len(out), 1)
+        # After TRACK_HOLD_S the track is dropped and the box disappears.
+        out = st.track_update(tr, [], now=1000.0 + st.TRACK_HOLD_S + 0.1)
+        self.assertEqual(out, [])
+        self.assertEqual(tr["tracks"], [])
+
+    def test_held_track_keeps_its_class(self):
+        tr = st.new_track_state()
+        st.track_update(tr, [[0.8, 1, 0, 0, 30, 30]], now=0.0)  # snail
+        out = st.track_update(tr, [], now=1.0)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][1], 1)  # still class 1, not hardcoded 0
+
+    def test_matching_detection_resets_hold_and_moves_box(self):
+        tr = st.new_track_state()
+        st.track_update(tr, [[0.9, 0, 10, 10, 50, 50]], now=0.0)
+        # IoU((10,10,50,50),(14,12,54,52)) ~ 0.75 > TRACK_IOU -> same track.
+        out = st.track_update(tr, [[0.7, 0, 14, 12, 54, 52]], now=1.0)
+        self.assertEqual(len(tr["tracks"]), 1)
+        self.assertEqual(tr["tracks"][0][4], 0)    # misses reset
+        self.assertEqual(tr["tracks"][0][7], 1.0)   # hold window refreshed
+        self.assertEqual(len(out), 1)               # no duplicate held box
+        self.assertEqual(out[0][2:6], [14, 12, 54, 52])
+
+    def test_fast_move_reassociates_by_center_distance(self):
+        tr = st.new_track_state()
+        st.track_update(tr, [[0.9, 0, 0, 0, 40, 40]], now=0.0)
+        # Jumped 30px right: IoU ~0.14 < TRACK_IOU, but center dist 30 is
+        # within TRACK_MAX_JUMP_FRAC * 40 -> same track, box follows the shrimp.
+        out = st.track_update(tr, [[0.8, 0, 30, 0, 70, 40]], now=0.5)
+        self.assertEqual(len(tr["tracks"]), 1)
+        self.assertEqual(tr["tracks"][0][:4], [30, 0, 70, 40])
+        self.assertEqual(len(out), 1)  # no stale held duplicate at the old spot
+
+    def test_far_away_box_spawns_a_new_track(self):
+        tr = st.new_track_state()
+        st.track_update(tr, [[0.9, 0, 0, 0, 40, 40]], now=0.0)
+        out = st.track_update(tr, [[0.8, 0, 500, 500, 540, 540]], now=0.5)
+        self.assertEqual(len(tr["tracks"]), 2)
+        # The old track is in its hold window, so its box is drawn once more.
+        self.assertEqual(len(out), 2)
+
+    def test_active_track_tolerates_jitter_and_distance(self):
+        tr = {"tracks": [[0, 0, 40, 40, 0, 0.9, 0, 0.0]]}
+        # IoU ~0.47: below the old REGISTRY_IOU=0.5 but above 0.3 -> exempt.
+        self.assertTrue(st._active_track(tr, (8, 8, 48, 48)))
+        # IoU ~0.14 but center dist 30 <= TRACK_MAX_JUMP_FRAC*40 -> exempt.
+        self.assertTrue(st._active_track(tr, (30, 0, 70, 40)))
+        # Far away -> not exempt.
+        self.assertFalse(st._active_track(tr, (500, 500, 540, 540)))
+        # A track with misses > 0 never exempts (no re-admitting static FPs
+        # during the stale-hold phase).
+        tr_missed = {"tracks": [[0, 0, 40, 40, 1, 0.9, 0, 0.0]]}
+        self.assertFalse(st._active_track(tr_missed, (0, 0, 40, 40)))
+
 
 if __name__ == "__main__":
     unittest.main()

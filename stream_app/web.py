@@ -188,10 +188,11 @@ def create_app():
                 "min_box_px": shrimp_tiled.MIN_BOX_PX,
                 "box_scale": shrimp_tiled.BOX_SCALE,
                 "track_iou": shrimp_tiled.TRACK_IOU,
-                "track_hold_passes": shrimp_tiled.TRACK_HOLD_PASSES,
+                "track_hold_s": shrimp_tiled.TRACK_HOLD_S,
             },
             "tracks": [
-                {"box": [t[0], t[1], t[2], t[3]], "misses": t[4], "conf": t[5]}
+                {"box": [t[0], t[1], t[2], t[3]], "misses": t[4], "conf": t[5],
+                 "cls": t[6]}
                 for t in state.shrimp_track.get("tracks", [])
             ],
         })

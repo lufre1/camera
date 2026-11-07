@@ -497,6 +497,29 @@ def _iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def _center_dist(a, b):
+    """Distance between the centers of two (x1, y1, x2, y2) rects."""
+    return (((a[0] + a[2]) - (b[0] + b[2])) ** 2
+            + ((a[1] + a[3]) - (b[1] + b[3])) ** 2) ** 0.5 / 2.0
+
+
+TRACK_MAX_JUMP_FRAC = 1.5  # center-distance fallback for track matching: centers
+                           # within this * max(track side) count as the same
+                           # object even at IoU ~0 (2026-11-07: passes are
+                           # 0.3-1.1s apart and a swimming shrimp can outrun
+                           # IoU-only association, leaving a stale held box at
+                           # the old spot for TRACK_HOLD_S)
+
+
+def _track_match(box, track_box, iou_thresh):
+    """True if box matches track_box: IoU >= iou_thresh, or centers within
+    TRACK_MAX_JUMP_FRAC * track max-side (fast object between passes)."""
+    if _iou(box, track_box) >= iou_thresh:
+        return True
+    size = max(track_box[2] - track_box[0], track_box[3] - track_box[1])
+    return _center_dist(box, track_box) <= TRACK_MAX_JUMP_FRAC * size
+
+
 def _active_track(track_state, box):
     """True if an active (non-missed) track currently holds a real object at box.
 
@@ -505,11 +528,14 @@ def _active_track(track_state, box):
     Overlapping such a track means this box is a real shrimp, not a static FP.
     Requiring t[4] == 0 (not the full hold window) ensures we never re-admit a
     static FP during the stale-hold phase after a shrimp has departed.
+    (2026-11-07: match is IoU >= 0.3 or center-distance via _track_match — the
+    old IoU >= REGISTRY_IOU=0.5 alone was broken by normal box jitter, so a
+    resting shrimp lost its exemption and flickered out of the gate.)
     """
     if not track_state:
         return False
     for t in track_state["tracks"]:
-        if t[4] == 0 and _iou(box, t[:4]) >= REGISTRY_IOU:
+        if t[4] == 0 and _track_match(box, t[:4], 0.3):
             return True
     return False
 
@@ -577,54 +603,51 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None,
     # the active model is 2-class (CLASSES >= 2). detect_tiled() itself stays
     # all-class so eval/mining can still see snail detections.
     two_class = CLASSES >= 2
-    def _on_tile(partial):
-        if on_tile is not None:
-            on_tile([d for d in partial if d[1] == 0 or (two_class and d[1] == 1)])
-    if model_name is None:
-        dets = detect_tiled(model, img, on_tile=_on_tile,
-                            tile_indices=tile_indices)
-    else:
-        dets = detect_for(model_name, model, img, on_tile=_on_tile,
-                          tile_indices=tile_indices)
-    dets = [d for d in dets if d[1] == 0 or (two_class and d[1] == 1)]
 
     # --- prune registry: expired, or the region is moving again ---
     now = time.time()
     state["registry"] = [e for e in state["registry"]
                          if now - e[6] <= REGISTRY_TTL_S
                          and motion(e[:4]) < MOTION_THRESH]
-
-    rejected = []
-    kept = []
     max_w = MAX_BOX_W_FRAC * W
-    for b in dets:
+
+    def gate(b, mutate):
+        """Per-box live gate, shared by the mid-pass partials and the final
+        pass (2026-11-07: partials used to be published pre-gate — class
+        filter only — so a box the pass end would reject flickered on screen
+        for part of the pass and vanished at pass end).
+
+        Returns (reason, motion); reason None means keep. mutate=True applies
+        the registry side effects (final pass only); mutate=False only reads
+        the registry, so re-gating a partial on every tile callback cannot
+        inflate the rejection counts."""
         c, cls, bx1, by1, bx2, by2 = b
         is_snail = (cls == 1)
         w, h = bx2 - bx1, by2 - by1
+        box = (bx1, by1, bx2, by2)
         # Snails are real (but static) objects: the motion gate + static-FP
         # registry exist to reject static tank textures, so they would wrongly
         # suppress a resting snail (and register it as an FP). Snails are
         # therefore gated only by their confidence threshold (applied in
         # _finalize_dets) + the shape filter below. Shrimp keep the full gate.
-        m = 0.0 if is_snail else motion((bx1, by1, bx2, by2))
+        m = 0.0 if is_snail else motion(box)
 
         # 1) known static location -> suppress instantly (shrimp only)
         #    (unless an active track holds a real shrimp here: a resting shrimp
         #    that was registered before it formed a track must not be suppressed)
         if not is_snail:
             reg = next((e for e in state["registry"]
-                        if e[4] >= REGISTRY_AFTER and _iou((bx1, by1, bx2, by2), e[:4])
+                        if e[4] >= REGISTRY_AFTER and _iou(box, e[:4])
                         >= REGISTRY_IOU), None)
-            if reg is not None and not _active_track(track_state, (bx1, by1, bx2, by2)):
-                reg[6] = now  # still firing here: keep the entry fresh
-                rejected.append([c, cls, bx1, by1, bx2, by2, m, "registry"])
-                continue
+            if reg is not None and not _active_track(track_state, box):
+                if mutate:
+                    reg[6] = now  # still firing here: keep the entry fresh
+                return "registry", m
 
         # 2) implausible geometry (both classes)
         if SHAPE_FILTER and (w / max(h, 1e-6) > MAX_ASPECT
                              or min(w, h) < MIN_BOX_PX or w > max_w):
-            rejected.append([c, cls, bx1, by1, bx2, by2, m, "shape"])
-            continue
+            return "shape", m
 
         # 3) static pixels -> reject, and count toward the registry (shrimp only)
         #    (skipped during warm-up so a box can show before the bg settles;
@@ -635,22 +658,51 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None,
         #    being gated/registered as a static FP)
         if (not is_snail and MOTION_GATE and not warmup
                 and min(w, h) >= MOTION_GATE_TINY_MAX and m < MOTION_THRESH
-                and not _active_track(track_state, (bx1, by1, bx2, by2))):
-            prev = next((e for e in state["registry"]
-                         if _iou((bx1, by1, bx2, by2), e[:4]) >= REGISTRY_IOU), None)
-            if prev is not None:
-                prev[0] = min(prev[0], bx1)
-                prev[1] = min(prev[1], by1)
-                prev[2] = max(prev[2], bx2)
-                prev[3] = max(prev[3], by2)
-                prev[4] += 1
-                prev[6] = now
-            else:
-                state["registry"].append([bx1, by1, bx2, by2, 1, now, now])
-            rejected.append([c, cls, bx1, by1, bx2, by2, m, "static"])
-            continue
+                and not _active_track(track_state, box)):
+            if mutate:
+                prev = next((e for e in state["registry"]
+                             if _iou(box, e[:4]) >= REGISTRY_IOU), None)
+                if prev is not None:
+                    prev[0] = min(prev[0], bx1)
+                    prev[1] = min(prev[1], by1)
+                    prev[2] = max(prev[2], bx2)
+                    prev[3] = max(prev[3], by2)
+                    prev[4] += 1
+                    prev[6] = now
+                else:
+                    state["registry"].append([bx1, by1, bx2, by2, 1, now, now])
+            return "static", m
 
-        kept.append(b)
+        return None, m
+
+    def _on_tile(partial):
+        if on_tile is None:
+            return
+        kept_partial = []
+        for d in partial:
+            if not (d[1] == 0 or (two_class and d[1] == 1)):
+                continue
+            reason, _ = gate(d, mutate=False)
+            if reason is None:
+                kept_partial.append(d)
+        on_tile(kept_partial)
+
+    if model_name is None:
+        dets = detect_tiled(model, img, on_tile=_on_tile,
+                            tile_indices=tile_indices)
+    else:
+        dets = detect_for(model_name, model, img, on_tile=_on_tile,
+                          tile_indices=tile_indices)
+    dets = [d for d in dets if d[1] == 0 or (two_class and d[1] == 1)]
+
+    rejected = []
+    kept = []
+    for b in dets:
+        reason, m = gate(b, mutate=True)
+        if reason is None:
+            kept.append(b)
+        else:
+            rejected.append([b[0], b[1], b[2], b[3], b[4], b[5], m, reason])
 
     state["rejected"] = rejected
     return kept
@@ -661,42 +713,59 @@ def update(state, model, img, track_state=None, on_tile=None, tile_indices=None,
 # that momentarily fails the motion gate (or dips below conf for a pass)
 # vanishes from the overlay until it moves again, and the box jitters between
 # passes. This lightweight IoU tracker sits ON TOP of the gated output of
-# update() and gives each shrimp a short-lived track: a track survives a few
-# consecutive empty passes (re-drawing its last box) so a briefly-missed shrimp
-# stays visible, then is dropped once it is genuinely gone. It does NOT replace
-# the motion gate / static-FP registry — those still reject static background;
-# the tracker only adds temporal persistence on top of what they keep.
+# update() and gives each shrimp a short-lived track: a track survives a short
+# hold window without a match (re-drawing its last box) so a briefly-missed
+# shrimp stays visible, then is dropped once it is genuinely gone. It does NOT
+# replace the motion gate / static-FP registry — those still reject static
+# background; the tracker only adds temporal persistence on top of what they
+# keep.
 TRACK_IOU = 0.4            # IoU to associate a detection with an existing track
-TRACK_HOLD_PASSES = 2      # consecutive empty passes a track survives (re-draws
-                           # its last box); ~covers the old SHRIMP_HOLD_TTL_S
-                           # (~1 worker pass) plus one, so a resting shrimp that
-                           # misses a pass or two stays visible
+TRACK_HOLD_S = 2.5         # wall-clock seconds a track survives without a
+                           # matched detection (re-draws its last box).
+                           # (2026-11-07: was TRACK_HOLD_PASSES=2 empty passes;
+                           # the live worker alternates fast focused passes with
+                           # ~1.1s full sweeps, so a pass count gave a short,
+                           # variable hold. Time-based keeps it constant.)
 
 
 def new_track_state():
     """Per-viewing-session tracker state. Owned by the stream worker thread
     only; replaced with a fresh one when the last viewer disconnects (no stale
     tracks across sessions)."""
-    return {"tracks": []}  # entries: [x1, y1, x2, y2, misses, last_conf]
+    # entries: [x1, y1, x2, y2, misses, last_conf, cls, last_seen]
+    # misses: consecutive unmatched passes (drives _active_track / focus
+    # tiles); last_seen: time.time() of the last match (drives the hold).
+    return {"tracks": []}
 
 
-def track_update(state, dets):
+def track_update(state, dets, now=None):
     """Associate gated detections to tracks and return the boxes to display.
 
     dets is the list from update() ([conf, cls, x1, y1, x2, y2] in full-frame
     pixels). Returns the same format: the current detections plus the last box
     of any track still within its hold window (so a briefly-missed shrimp stays
-    visible). A track is dropped once it exceeds TRACK_HOLD_PASSES consecutive
-    empty passes (the miss counter is the expiry mechanism).
+    visible). A track is dropped once TRACK_HOLD_S seconds pass without a
+    matching detection (wall-clock, so fast focused passes don't shorten it).
+
+    now (optional): timestamp for this pass, time.time() by default; tests pass
+    it explicitly to exercise the hold window.
     """
+    if now is None:
+        now = time.time()
     tracks = state["tracks"]
 
     # 0) Increment the miss counter for every track this pass; a matched
-    #    detection resets it to 0 below. This is what ages a track out.
+    #    detection resets it to 0 below. misses still drives _active_track /
+    #    the focused-pass tile selection (only freshly-matched tracks count).
     for t in tracks:
         t[4] += 1
 
-    # 1) Associate each detection to the highest-IoU track (greedy, one-to-one).
+    # 1) Associate each detection to the best track (greedy, one-to-one):
+    #    highest IoU >= TRACK_IOU wins; if none, fall back to the nearest
+    #    center within TRACK_MAX_JUMP_FRAC of a track side (2026-11-07: a
+    #    swimming shrimp can have ~0 IoU with its own track between passes —
+    #    without the fallback the track stays held at the old spot while the
+    #    detection spawns a second track, showing a stale duplicate box).
     used = set()
     for d in dets:
         c, cls, bx1, by1, bx2, by2 = d
@@ -708,25 +777,36 @@ def track_update(state, dets):
             iou = _iou(box, t[:4])
             if iou > best_iou:
                 best_i, best_iou = i, iou
+        if best_i is None:
+            best_d = None
+            for i, t in enumerate(tracks):
+                if i in used or not _track_match(box, t[:4], TRACK_IOU):
+                    continue
+                dist = _center_dist(box, t[:4])
+                if best_d is None or dist < best_d:
+                    best_i, best_d = i, dist
         if best_i is not None:
             t = tracks[best_i]
             t[0], t[1], t[2], t[3] = box
             t[4] = 0            # reset miss counter
             t[5] = c
+            t[6] = cls          # held boxes keep their own class (snail stays 1)
+            t[7] = now          # refresh the hold window
             used.add(best_i)
         else:
-            tracks.append([bx1, by1, bx2, by2, 0, c])
+            tracks.append([bx1, by1, bx2, by2, 0, c, cls, now])
 
-    # 2) Age out tracks that have missed too many consecutive passes.
-    tracks[:] = [t for t in tracks if t[4] <= TRACK_HOLD_PASSES]
+    # 2) Age out tracks whose hold window has expired (wall-clock seconds,
+    #    not pass count: focused passes are much faster than full sweeps).
+    tracks[:] = [t for t in tracks if now - t[7] <= TRACK_HOLD_S]
 
     # 3) Build the output: current detections, plus the last box of any track
-    #    that is currently in its hold window (misses > 0) but not already
+    #    currently in its hold window (misses > 0) but not already
     #    represented by a fresh detection this pass.
     out = [list(d) for d in dets]
     for t in tracks:
         if t[4] > 0:
-            out.append([t[5], 0, t[0], t[1], t[2], t[3]])
+            out.append([t[5], t[6], t[0], t[1], t[2], t[3]])
     return out
 
 

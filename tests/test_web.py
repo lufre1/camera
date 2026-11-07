@@ -11,7 +11,7 @@ import numpy as np
 
 import optimized_stream
 import shrimp_tiled
-from stream_app import state
+from stream_app import detection, state
 
 
 class _TempDataset:
@@ -222,6 +222,24 @@ class WebTests(unittest.TestCase):
             "/eval/annotated/whatever.jpg/bogus.png").status_code, 400)
         self.assertEqual(self.client.get(
             "/eval/annotated/../x.jpg/gt.png").status_code, 404)
+
+
+class PartialMergeTests(unittest.TestCase):
+    """_publish_partial must never shrink the visible box set mid-pass."""
+
+    def test_partial_replaces_overlapping_and_keeps_uncovered(self):
+        prev = [[0.9, 0, 0, 0, 50, 50], [0.8, 1, 500, 500, 560, 560]]
+        # IoU(prev[0], partial[0]) ~ 0.85 >= TRACK_IOU -> prev[0] is replaced
+        # by the partial's box; prev[1] (other tile) survives the pass.
+        partial = [[0.9, 0, 2, 2, 52, 52]]
+        merged = detection._merge_partial(prev, partial)
+        self.assertEqual(len(merged), 2)
+        self.assertIn([0.9, 0, 2, 2, 52, 52], merged)
+        self.assertIn([0.8, 1, 500, 500, 560, 560], merged)
+
+    def test_empty_partial_keeps_previous_set(self):
+        prev = [[0.9, 0, 0, 0, 50, 50]]
+        self.assertEqual(detection._merge_partial(prev, []), prev)
 
 
 if __name__ == "__main__":
