@@ -12,6 +12,7 @@ import numpy as np
 import psutil
 
 import shrimp_tiled
+from . import camera
 from . import state
 
 
@@ -31,6 +32,48 @@ def maybe_collect(img):
             print(f"[collector] saved {name} (viewer active)", flush=True)
     except Exception as e:
         print(f"[collector] {e}", flush=True)
+
+
+def _periodic_collect():
+    """Save one frame every COLLECT_INTERVAL_S, whether or not anyone watches.
+
+    Wakes the camera if it is asleep (and puts it back to sleep afterwards
+    unless a viewer connected meanwhile), applies the same near-black gate as
+    maybe_collect, and shares state.last_collect_ts with it so the overall
+    rate stays one frame per COLLECT_INTERVAL_S with or without viewers.
+    """
+    while True:
+        time.sleep(state.COLLECT_INTERVAL_S)
+        if not state.COLLECT_ENABLED:
+            continue
+        try:
+            now = time.time()
+            if now - state.last_collect_ts < state.COLLECT_INTERVAL_S:
+                continue  # viewer-driven collector already saved recently
+            was_running = camera.is_running()
+            if not was_running:
+                camera.start()
+                time.sleep(2)  # let the sensor warm up
+            try:
+                camera.capture_array()  # flush the stale/dark pipeline frame
+                time.sleep(0.5)         # let auto-exposure settle
+                arr = camera.capture_array()
+                if float(arr.mean()) < 100.0:
+                    continue            # dark tank (lights off) — skip
+                os.makedirs(state.COLLECT_DIR, exist_ok=True)
+                name = time.strftime("capture_%Y-%m-%d_%H-%M-%S.jpg")
+                if cv2.imwrite(os.path.join(state.COLLECT_DIR, name),
+                               cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)):
+                    state.last_collect_ts = now
+                    print(f"[collector] saved {name} (periodic)", flush=True)
+            finally:
+                if not was_running:
+                    with state.lock:
+                        viewers = state.viewer_count
+                    if viewers == 0:
+                        camera.stop()
+        except Exception as e:
+            print(f"[collector] {e}", flush=True)
 
 
 def _merge_partial(prev, partial):
@@ -235,3 +278,4 @@ def start_background_threads():
     _started = True
     threading.Thread(target=_worker, daemon=True).start()
     threading.Thread(target=_stats_loop, daemon=True).start()
+    threading.Thread(target=_periodic_collect, daemon=True).start()
