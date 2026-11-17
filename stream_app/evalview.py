@@ -52,17 +52,6 @@ def eval_frames_api():
     return jsonify({"frames": eval_frames()})
 
 
-@bp.route("/api/eval/models")
-def eval_models():
-    """All .pt models in the repo root, registry models first."""
-    names = sorted(f for f in os.listdir(state.REPO)
-                   if f.endswith(".pt")
-                   and os.path.isfile(os.path.join(state.REPO, f)))
-    registered = [n for n in names if n in shrimp_tiled.MODEL_CONFIGS]
-    rest = [n for n in names if n not in shrimp_tiled.MODEL_CONFIGS]
-    return jsonify({"models": registered + rest})
-
-
 @bp.route("/eval/frame/<name>")
 def eval_frame(name):
     if "/" in name or "\\" in name or name.startswith("."):

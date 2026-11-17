@@ -43,7 +43,8 @@ matching one instead of re-deriving steps: `kaggle-pack-push-dataset`,
 Running a model at a layout/resolution it wasn't trained at silently degrades
 detection.
 
-**2026-11-05 retirement — one live model remains:**
+**2026-11-05 retirement — one live default model remains (v7 added 2026-11-16
+alongside for A/B testing, not the default):**
 
 - `shrimp_snail_4tile_v2.pt` — **the only fine-tuned model, live default**.
   2-class (0=red_shrimp, 1=snail), **2x2 @ 640 over the frame trimmed 5% on
@@ -56,6 +57,12 @@ detection.
   Class-0 F1 **0.883** (P 0.914 / R 0.855, TP159 FP15 FN27) on the 55-frame
   eval split as of 2026-11-05 (200 shrimp GT; ±0.03 noise, only >0.02 deltas
   count).
+- `shrimp_snail_4tile_v7.pt` — added 2026-11-16 for A/B testing via the model
+  dropdown (v2 stays the live default). Kernel v7 retrain on the
+  verified-labels-only dataset (`lufre1/shrimp-in-domain-4tile-v6-verified`,
+  778 proofread frames), same 2x2 @ 640 5%-trim layout. Class-0 F1 **0.902**
+  (P 0.912 / R 0.892, TP166 FP16 FN20) on the frozen 55-frame eval split vs
+  0.883 for v2 — below the >0.903 deploy gate, so not deployed as default.
 - Retired 2026-11-05 (files deleted, registry entries removed, out of the UI
   and `switch_model()` allowed list) after re-eval on the expanded eval split —
   class-0 F1: `shrimp_red_n.pt` 0.602, `shrimp_red_8x1.pt` 0.727,
@@ -72,7 +79,11 @@ detection.
   `MODEL_LABELS` in `stream_app/state.py`. `SELECTABLE_MODELS` (base models +
   registry entries with `CLASSES >= 2`) drives both the dropdown and
   `/api/switch_model` validation, so no other list needs editing (see
-  `add-model-to-dashboard` skill).
+  `add-model-to-dashboard` skill). Every model dropdown in the UI (dashboard,
+  `/label` annotate, `/eval`) is served by `GET /api/models?scope=live|annotate|eval`
+  from `state.model_options()`, so they all pick up a new registered 2-class
+  model automatically; `annotate` additionally requires the `.pt` on disk and
+  never offers the 1-class snail annotator.
 
 ### Measured dead ends (2026-11-04, v2 profile, 55-frame eval, class-0 F1)
 

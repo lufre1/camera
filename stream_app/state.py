@@ -26,6 +26,11 @@ LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
 EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
 CLIPS_ROOT = os.path.join(LABEL_ROOT, "clips")
+# Manifest of frames whose label file was written by auto_annotate.py and not
+# yet proofread via /label (one frame filename per line). Derived state —
+# covered by the shrimp_dataset/* gitignore rule; pack_dataset only reads
+# labels/*.txt, so this can never leak into training.
+SEEDED_MANIFEST = os.path.join(LABEL_ROOT, "seeded.txt")
 COLLECT_DIR = LABEL_RAW_DIR
 TIMELAPSE_DIR = os.environ.get("TIMELAPSE_DIR", "/home/pi/Desktop/timelapse")
 
@@ -40,6 +45,7 @@ MODEL_LABELS = {
     "yolo11s.pt": "Small (Slower)",
     "yolo11m.pt": "Medium (Very Slow)",
     "shrimp_snail_4tile_v2.pt": "Shrimp+Snail 4-tile v2 640px (2x2, 5% trim)",
+    "shrimp_snail_4tile_v7.pt": "Shrimp+Snail 4-tile v7 640px (verified labels, A/B test)",
 }
 # Only 2-class tiled models drive the live shrimp pipeline. The 1-class snail
 # annotator also has a MODEL_CONFIGS entry, but it must not activate the live
@@ -127,3 +133,34 @@ def get_eval_model(name):
             loaded = load_model(name)
             eval_models[name] = loaded
         return loaded
+
+
+def model_options(scope="live"):
+    """Model choices for a UI selector as [{name, label}] — the single source
+    of truth behind every model dropdown in the app (dashboard, /label
+    annotate, /eval all go through /api/models).
+
+    scope="live":     models that may drive the live stream (SELECTABLE_MODELS:
+                      base models + registered 2-class tiled models).
+    scope="annotate": registered 2-class tiled models whose weights are on
+                      disk — exactly what /api/label/annotate accepts, so the
+                      dropdown can never offer a model the backend rejects.
+                      The 1-class snail annotator stays out (its class-0 output
+                      would be saved as shrimp) and so do base yolo11*.pt
+                      (no tiling profile).
+    scope="eval":     every .pt in the repo root, registered models first.
+    """
+    if scope == "live":
+        names = list(SELECTABLE_MODELS)
+    elif scope == "annotate":
+        names = [n for n in TILED_MODELS if os.path.isfile(model_path(n))]
+    elif scope == "eval":
+        on_disk = sorted(f for f in os.listdir(REPO)
+                         if f.endswith(".pt")
+                         and os.path.isfile(os.path.join(REPO, f)))
+        names = ([n for n in on_disk if n in shrimp_tiled.MODEL_CONFIGS]
+                 + [n for n in on_disk
+                    if n not in shrimp_tiled.MODEL_CONFIGS])
+    else:
+        return []
+    return [{"name": n, "label": MODEL_LABELS.get(n, n)} for n in names]

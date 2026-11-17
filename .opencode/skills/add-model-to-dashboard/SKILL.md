@@ -27,7 +27,9 @@ switch via the UI).
    `MODEL_LABELS`. Nothing else: `SELECTABLE_MODELS` (base models + registry
    entries with `CLASSES >= 2`) drives the dashboard dropdown and the
    `/api/switch_model` validation. Models with `CLASSES < 2` (e.g. the snail
-   annotator) stay out of the live UI by design.
+   annotator) stay out of the live UI by design. The `/label` annotate and
+   `/eval` dropdowns are served by `/api/models?scope=annotate|eval`
+   (`state.model_options()`), so they pick the model up automatically too.
 3. `sudo systemctl restart python_camera_stream.service` (or just pick the
    model in the UI, which calls `set_config` + lazy-loads it).
 

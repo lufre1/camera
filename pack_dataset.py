@@ -333,13 +333,16 @@ def build(items, out=OUT, dataset_id="shrimp-in-domain",
             print(f"warning: unreadable image, skipping: {img}")
             continue
         mod = modality_of(im)
+        del im  # don't hold every frame in RAM (2560x1440x3 ~ 11 MB each; a
+                 # ~1000-frame pack OOMs on the 8 GB Pi otherwise) — the write
+                 # loop below re-reads each image.
         day = time_bucket_of(stem)
-        buckets.setdefault((day, mod, pos), []).append((stem, img, lf, im))
+        buckets.setdefault((day, mod, pos), []).append((stem, img, lf))
     split_of = {}
     for (day, mod, pos), group in buckets.items():
         rng.shuffle(group)
         n_val = max(1, round(0.2 * len(group))) if len(group) >= 2 else 0
-        for i, (stem, img, lf, im) in enumerate(group):
+        for i, (stem, img, lf) in enumerate(group):
             split_of[stem] = "val" if i < n_val else "train"
 
     # Write crops in shuffled order so the on-disk train/val folders are not

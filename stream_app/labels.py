@@ -1,12 +1,14 @@
 """Dataset labeling page and API (shrimp_dataset + clips + held-out eval)."""
 
 import os
+import threading
 import time
 
 import cv2
 import numpy as np
 import shrimp_tiled
-from flask import (Blueprint, jsonify, render_template, request, send_file)
+from flask import (Blueprint, Response, jsonify, render_template, request,
+                   send_file)
 
 from . import camera, state
 
@@ -105,6 +107,27 @@ def write_label(label_path, lines):
     os.replace(tmp, label_path)
 
 
+def read_seeded():
+    """Frame filenames whose label was machine-seeded, not yet proofread."""
+    try:
+        with open(state.SEEDED_MANIFEST) as f:
+            return {line.strip() for line in f if line.strip()}
+    except OSError:
+        return set()
+
+
+def unmark_seeded(name):
+    """Drop a frame from the seeded manifest (called on human save/skip)."""
+    names = read_seeded()
+    if name in names:
+        names.discard(name)
+        tmp = state.SEEDED_MANIFEST + ".tmp"
+        with open(tmp, "w") as f:
+            for n in sorted(names):
+                f.write(n + "\n")
+        os.replace(tmp, state.SEEDED_MANIFEST)
+
+
 @bp.route("/label")
 def label_page():
     clip = request.args.get("clip", "")
@@ -113,12 +136,45 @@ def label_page():
     return render_template("label.html", initial_clip=clip)
 
 
+# /label/frame serves a downscaled preview (frames are 2560x1440, ~1 MB each —
+# shipping the full JPEG to the browser on every frame dominates page load).
+# 1920 wide keeps the image sharp when displayed full-screen, at ~1/3 the
+# bytes. Raw captures are immutable, so previews are cached in memory and the
+# browser may cache them too. ?full=1 still serves the original file.
+PREVIEW_MAX_W = 1920
+_preview_cache = {}          # raw_path -> preview jpeg bytes
+_preview_lock = threading.Lock()
+
+
 @bp.route("/label/frame/<name>")
 def label_frame(name):
     raw_p, _ = label_paths(name, request.args.get("clip"))
     if raw_p is None:
         return "frame not found", 404
-    return send_file(raw_p, mimetype="image/jpeg", conditional=True)
+    if request.args.get("full") == "1":
+        return send_file(raw_p, mimetype="image/jpeg", conditional=True)
+    with _preview_lock:
+        buf = _preview_cache.get(raw_p)
+    if buf is None:
+        img = cv2.imread(raw_p)
+        if img is None:
+            return "unreadable frame", 500
+        h, w = img.shape[:2]
+        if w > PREVIEW_MAX_W:
+            img = cv2.resize(img, (PREVIEW_MAX_W, round(h * PREVIEW_MAX_W / w)),
+                             interpolation=cv2.INTER_AREA)
+        ok, enc = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            return "encode failed", 500
+        buf = enc.tobytes()
+        with _preview_lock:
+            if len(_preview_cache) >= 16:
+                _preview_cache.clear()
+            _preview_cache[raw_p] = buf
+    resp = Response(buf, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    resp.set_etag(f"{os.path.getmtime(raw_p):.0f}-{os.path.getsize(raw_p)}")
+    return resp.make_conditional(request)
 
 
 @bp.route("/api/label/clips")
@@ -131,14 +187,23 @@ def label_frames():
     clip = request.args.get("clip")
     mode = request.args.get("mode", "label")
     snails = request.args.get("snails") == "1"
+    # pending=1: only auto-seeded frames still awaiting proofreading. The
+    # manifest only covers the default in-domain set, so it is ignored for
+    # clips/eval.
+    pending = request.args.get("pending") == "1" and not clip
     unlabeled, labeled, skipped = label_counts(clip)
+    seeded = read_seeded() if pending else None
     if mode == "review":
         frames = labeled_frames(clip, snails=snails)
+        if pending:
+            frames = [f for f in frames if f in seeded]
         return jsonify({"frames": frames, "labeled": labeled,
-                        "skipped": skipped, "total": len(frames)})
+                        "skipped": skipped, "total": len(frames),
+                        "pending": len(seeded) if pending else 0})
     return jsonify({"frames": unlabeled, "labeled": labeled,
                     "skipped": skipped,
-                    "total": len(unlabeled) + labeled + skipped})
+                    "total": len(unlabeled) + labeled + skipped,
+                    "pending": len(seeded) if pending else 0})
 
 
 @bp.route("/api/label/boxes")
@@ -164,7 +229,9 @@ def label_boxes():
                 boxes.append({"x1": (cx - w / 2) * W, "y1": (cy - h / 2) * H,
                               "x2": (cx + w / 2) * W, "y2": (cy + h / 2) * H,
                               "cls": int(cls)})
-    return jsonify({"boxes": boxes})
+    # w/h = raw frame size; boxes stay in RAW pixels even though /label/frame
+    # serves a downscaled preview — the UI converts via these dimensions.
+    return jsonify({"boxes": boxes, "w": W, "h": H})
 
 
 @bp.route("/api/label/annotate", methods=["POST"])
@@ -256,6 +323,7 @@ def label_save():
         return jsonify({"status": "error",
                         "message": "all boxes degenerate after clamping"}), 400
     write_label(label_p, lines)
+    unmark_seeded(data.get("name", ""))
     unlabeled, labeled, skipped = label_counts(clip)
     return jsonify({"status": "ok", "boxes": len(lines), "labeled": labeled,
                     "skipped": skipped, "remaining": len(unlabeled),
@@ -271,6 +339,7 @@ def label_skip():
     if raw_p is None:
         return jsonify({"status": "error", "message": "unknown frame"}), 400
     write_label(label_p, [])
+    unmark_seeded(data.get("name", ""))
     unlabeled, labeled, skipped = label_counts(clip)
     return jsonify({"status": "ok", "labeled": labeled, "skipped": skipped,
                     "remaining": len(unlabeled),

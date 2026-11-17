@@ -56,19 +56,20 @@ async function loadFrame() {
 async function init() {
     const d = await (await fetch('/api/eval/frames')).json();
     frames = d.frames;
-    const md = await (await fetch('/api/eval/models')).json();
+    const md = await (await fetch('/api/models?scope=eval')).json();
     const models = md.models || [];
+    const names = models.map(m => m.name);
     for (const sel of [selOld, selNew]) {
         sel.innerHTML = '';
         for (const m of models) {
             const o = document.createElement('option');
-            o.value = m;
-            o.textContent = m;
+            o.value = m.name;
+            o.textContent = m.label;
             sel.appendChild(o);
         }
     }
-    selOld.value = models.includes('yolo11n.pt') ? 'yolo11n.pt' : (models[0] || '');
-    selNew.value = models.includes('shrimp_snail_4tile_v2.pt') ? 'shrimp_snail_4tile_v2.pt' : (models[0] || '');
+    selOld.value = names.includes('yolo11n.pt') ? 'yolo11n.pt' : (names[0] || '');
+    selNew.value = names.includes('shrimp_snail_4tile_v2.pt') ? 'shrimp_snail_4tile_v2.pt' : (names[0] || '');
     selOld.onchange = loadFrame;
     selNew.onchange = loadFrame;
     if (!frames.length) { document.getElementById('status').innerText = 'no eval frames'; return; }

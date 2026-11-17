@@ -6,6 +6,9 @@
     <link rel="stylesheet" href="/static/theme.css">
     <style>
         .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+        /* Full-width stage: inline-block would shrink-wrap to the preview's
+           intrinsic width (1920px) instead of filling the screen. */
+        #stage { display: block; width: 100%; }
         button:disabled { opacity: .5; cursor: wait; }
         .primary { background: #28a745; color: white; }
         .warn { background: #6c757d; color: white; }
@@ -34,6 +37,7 @@
         <button class="size" id="btnReload">↻ Reload</button>
         <button class="size" id="btnMode" style="background:#6f42c1;color:#fff;">Review labeled</button>
         <label style="font-size:13px;color:#9aa;margin-left:8px"><input type="checkbox" id="chkSnails"> 🐌 with snails</label>
+        <label style="font-size:13px;color:#9aa;margin-left:8px" title="Auto-seeded frames not yet saved/skipped in this UI (shrimp_dataset/seeded.txt)"><input type="checkbox" id="chkPending"> ⏳ needs proofread (auto-seeded)</label>
     </div>
     <div class="bar">
         <label for="annModel" style="font-size:13px;color:#9aa">Annotate model:</label>
@@ -70,7 +74,8 @@
         Click the shrimp to drop a box of the chosen size (point mode) · click-drag to draw an exact
         rectangle · click a box's × to delete just that one · <kbd>U</kbd> undo · <kbd>C</kbd> clear ·
         <kbd>T</kbd> toggle class (shrimp/snail) · <kbd>S</kbd> skip (no shrimp) · <kbd>Enter</kbd> save ·
-        <kbd>←</kbd>/<kbd>→</kbd> prev/next · "Review labeled" to correct already-labeled frames ·
+        <kbd>←</kbd>/<kbd>→</kbd> prev/next, wrapping at the ends (<kbd>←</kbd> on the first image jumps to the newest, <kbd>→</kbd> on the last to the first) · "Review labeled" to correct already-labeled frames ·
+        in review mode, "⏳ needs proofread" lists only auto-seeded frames not yet saved/skipped here ·
         "Annotate" runs the selected model over the current frame to pre-fill boxes
     </p>
     <div id="done" style="display:none">

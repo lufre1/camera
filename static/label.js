@@ -6,14 +6,20 @@ let boxes = [];      // [{x1,y1,x2,y2,cls}] in FULL-frame pixels
 let curCls = 0;      // active class for new boxes: 0=shrimp, 1=snail
 let sizeW = 200, sizeH = 110;   // point-mode box size (full-frame px)
 let clip = document.body.dataset.initialClip || '';       // active clip name ('' = default in-domain set)
+let fullW = 0, fullH = 0;       // raw frame size in px; boxes are stored in raw px
 const DRAG_THRESH = 8;          // display px before a press becomes a drag
 
 const img = document.getElementById('frame');
 const cv = document.getElementById('overlay');
 const ctx = cv.getContext('2d');
 
-const scaleX = () => img.naturalWidth / cv.clientWidth;
-const scaleY = () => img.naturalHeight / cv.clientHeight;
+// /label/frame serves a downscaled preview, so naturalWidth is NOT the raw
+// frame width — convert via fullW/fullH from /api/label/boxes (fall back to
+// the image itself only if that fetch failed).
+const frameW = () => fullW || img.naturalWidth;
+const frameH = () => fullH || img.naturalHeight;
+const scaleX = () => frameW() / cv.clientWidth;
+const scaleY = () => frameH() / cv.clientHeight;
 
 function syncCanvas() {
     if (!img.naturalWidth) return;
@@ -90,7 +96,7 @@ cv.addEventListener('pointerup', (e) => {
     downPt = null; rubber = null; draw();
 });
 function addBox(x1, y1, x2, y2) {
-    const W = img.naturalWidth, H = img.naturalHeight;
+    const W = frameW(), H = frameH();
     boxes.push({ x1: Math.max(0, Math.min(x1, W)), y1: Math.max(0, Math.min(y1, H)),
                  x2: Math.max(0, Math.min(x2, W)), y2: Math.max(0, Math.min(y2, H)),
                  cls: curCls });
@@ -99,8 +105,9 @@ function addBox(x1, y1, x2, y2) {
 
 async function loadQueue() {
     const snails = (mode === 'review' && document.getElementById('chkSnails').checked) ? '1' : '0';
+    const pending = (mode === 'review' && document.getElementById('chkPending').checked) ? '1' : '0';
     let q = clip ? '?clip=' + encodeURIComponent(clip) : '';
-    q += (q ? '&' : '?') + 'mode=' + mode + '&snails=' + snails;
+    q += (q ? '&' : '?') + 'mode=' + mode + '&snails=' + snails + '&pending=' + pending;
     const d = await (await fetch('/api/label/frames' + q)).json();
     queue = d.frames;
     idx = 0;
@@ -111,8 +118,9 @@ async function loadQueue() {
 function updateStatus(d) {
     const el = document.getElementById('status');
     const pos = queue.length ? (' — ' + (idx + 1) + ' / ' + queue.length) : '';
+    const pend = (mode === 'review' && d.pending) ? ' · ⏳ ' + d.pending + ' need proofread' : '';
     if (current) el.innerText = current + pos + '  —  ' +
-        d.labeled + ' labeled · ' + d.skipped + ' skipped · ' + queue.length + ' remaining';
+        d.labeled + ' labeled · ' + d.skipped + ' skipped · ' + queue.length + ' remaining' + pend;
     else el.innerText = 'loading…';
     const total = d.total || 1;
     document.getElementById('progressBar').style.width =
@@ -124,7 +132,9 @@ function showDone(d) {
     document.getElementById('done').style.display = 'block';
     if (mode === 'review') {
         document.getElementById('doneStats').innerText =
-            'No labeled frames to review in this set.';
+            document.getElementById('chkPending').checked
+                ? 'All auto-seeded frames proofread 🎉'
+                : 'No labeled frames to review in this set.';
     } else {
         document.getElementById('doneStats').innerText =
             'Dataset complete: ' + d.labeled + ' frames with shrimp, ' + d.skipped + ' negatives.';
@@ -138,22 +148,33 @@ function loadFrameAt(i) {
 function loadFrame(name) {
     current = name;
     boxes = [];
-    const q = clip ? '&clip=' + encodeURIComponent(clip) : '';
-    img.src = '/label/frame/' + encodeURIComponent(name) + '?t=' + Date.now() + q;
+    fullW = fullH = 0;
+    // No cache-buster: frame files are immutable, so the browser may cache
+    // them by name and Prev/Next back to a seen frame is instant.
+    img.src = '/label/frame/' + encodeURIComponent(name) +
+        (clip ? '?clip=' + encodeURIComponent(clip) : '');
     document.getElementById('status').innerText = 'loading… ' + name;
-    if (mode === 'review') loadBoxes(name);
+    loadBoxes(name);   // always: the response carries the raw frame w/h
 }
 async function loadBoxes(name) {
     const q = clip ? '&clip=' + encodeURIComponent(clip) : '';
     try {
         const d = await (await fetch('/api/label/boxes?name=' +
             encodeURIComponent(name) + q)).json();
+        fullW = d.w || img.naturalWidth;
+        fullH = d.h || img.naturalHeight;
         boxes = d.boxes || [];
-        draw();
+        syncCanvas();
     } catch (e) { boxes = []; }
 }
-function prev() { if (queue.length) loadFrameAt(idx - 1); }
-function next() { if (queue.length) loadFrameAt(idx + 1); }
+function prev() {
+    if (!queue.length) return;
+    loadFrameAt(idx <= 0 ? queue.length - 1 : idx - 1);   // ← at image 1: jump to latest
+}
+function next() {
+    if (!queue.length) return;
+    loadFrameAt(idx >= queue.length - 1 ? 0 : idx + 1);   // → at the last image: jump to first
+}
 img.onload = () => { syncCanvas(); updateStatus({ labeled: 0, skipped: 0, total: 1 }); };
 window.addEventListener('resize', syncCanvas);
 
@@ -235,6 +256,9 @@ document.getElementById('btnMode').onclick = () => {
 document.getElementById('chkSnails').onchange = () => {
     if (mode === 'review') loadQueue();
 };
+document.getElementById('chkPending').onchange = () => {
+    if (mode === 'review') loadQueue();
+};
 document.getElementById('btnGrow').onclick = () => { sizeW += 10; sizeH = Math.round(sizeW * 0.55); updateSize(); };
 document.getElementById('btnShrink').onclick = () => { sizeW = Math.max(40, sizeW - 10); sizeH = Math.round(sizeW * 0.55); updateSize(); };
 function updateSize() {
@@ -281,11 +305,17 @@ loadClips();
 loadQueue();
 
 // Annotate: run a selected model over the current frame and pre-fill the boxes.
-const ANN_MODELS = ['shrimp_snail_4tile_v2.pt'];
+// The dropdown comes from /api/models?scope=annotate (registered 2-class models
+// on disk — the same set /api/label/annotate accepts), so newly added models
+// show up here automatically. Defaults to the live stream's model.
 const annModel = document.getElementById('annModel');
-annModel.innerHTML = ANN_MODELS.map(m =>
-    '<option value="' + m + '">' + m + '</option>').join('');
-annModel.value = 'shrimp_snail_4tile_v2.pt';
+fetch('/api/models?scope=annotate').then(r => r.json()).then(d => {
+    const models = d.models || [];
+    annModel.innerHTML = models.map(m =>
+        '<option value="' + m.name + '">' + m.label + '</option>').join('');
+    const cur = models.some(m => m.name === d.current);
+    annModel.value = cur ? d.current : (models.length ? models[0].name : '');
+}).catch(() => { annModel.innerHTML = ''; });
 document.getElementById('annConfShrimp').value = 0.5;
 document.getElementById('annConfSnail').value = 0.25;
 document.getElementById('btnAnnotate').onclick = async () => {

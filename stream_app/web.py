@@ -44,9 +44,27 @@ def create_app():
 
     @app.route("/")
     def index():
-        return render_template("index.html", model_labels=state.MODEL_LABELS,
-                               selectable_models=state.SELECTABLE_MODELS,
-                               default_model=state.DEFAULT_MODEL_NAME)
+        live = state.model_options("live")
+        return render_template(
+            "index.html",
+            model_labels={m["name"]: m["label"] for m in live},
+            selectable_models=[m["name"] for m in live],
+            default_model=state.DEFAULT_MODEL_NAME)
+
+    @app.route("/api/models")
+    def models():
+        """Model choices for any UI selector: ?scope=live|annotate|eval.
+
+        Single source of truth (state.model_options) shared by the dashboard
+        dropdown, /label's annotate model and /eval's old/new selectors.
+        Returns [{name, label}] plus the live model name as "current".
+        """
+        scope = request.args.get("scope", "live")
+        if scope not in ("live", "annotate", "eval"):
+            return jsonify({"status": "error",
+                            "message": "scope must be live, annotate or eval"}), 400
+        return jsonify({"scope": scope, "current": state.current_model_name,
+                        "models": state.model_options(scope)})
 
     @app.route("/cam")
     def cam_page():

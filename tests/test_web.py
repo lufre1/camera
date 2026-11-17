@@ -22,19 +22,26 @@ class _TempDataset:
         self.raw = os.path.join(self.root, "raw")
         self.labels = os.path.join(self.root, "labels")
         self.clips = os.path.join(self.root, "clips")
+        self.seeded = os.path.join(self.root, "seeded.txt")
         os.makedirs(self.raw)
         os.makedirs(self.labels)
         self._saved = (state.LABEL_RAW_DIR, state.LABEL_LABELS_DIR,
-                       state.CLIPS_ROOT)
+                       state.CLIPS_ROOT, state.SEEDED_MANIFEST)
         state.LABEL_RAW_DIR = self.raw
         state.LABEL_LABELS_DIR = self.labels
         state.CLIPS_ROOT = self.clips
+        state.SEEDED_MANIFEST = self.seeded
         return self
 
     def __exit__(self, *exc):
         (state.LABEL_RAW_DIR, state.LABEL_LABELS_DIR,
-         state.CLIPS_ROOT) = self._saved
+         state.CLIPS_ROOT, state.SEEDED_MANIFEST) = self._saved
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def seed(self, *names):
+        with open(self.seeded, "w") as f:
+            for n in names:
+                f.write(n + "\n")
 
     def add_frame(self, name, width=100, height=80):
         path = os.path.join(self.raw, name)
@@ -70,6 +77,47 @@ class WebTests(unittest.TestCase):
         self.assertIn("yolo11n.pt", html)
         # The 1-class snail annotator must not be switchable on the live page.
         self.assertNotIn("snail_annotator_416.pt", html)
+
+    def test_api_models_scopes(self):
+        r = self.client.get("/api/models?scope=bogus")
+        self.assertEqual(r.status_code, 400)
+
+        live = self.client.get("/api/models?scope=live").get_json()
+        self.assertEqual([m["name"] for m in live["models"]],
+                         list(state.SELECTABLE_MODELS))
+        self.assertEqual(live["current"], state.current_model_name)
+        names = [m["name"] for m in live["models"]]
+        self.assertIn("shrimp_snail_4tile_v7.pt", names)
+        self.assertNotIn("snail_annotator_416.pt", names)
+        for m in live["models"]:
+            self.assertTrue(m["label"])
+
+        # annotate/eval depend on which weights are on disk: point REPO at a
+        # throwaway dir so the result does not depend on the host's files.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(state, "REPO", tmp):
+            for f in ("b_free.pt", "shrimp_snail_4tile_v2.pt",
+                      "snail_annotator_416.pt"):
+                open(os.path.join(tmp, f), "w").close()
+            ann = self.client.get("/api/models?scope=annotate").get_json()
+            ev = self.client.get("/api/models?scope=eval").get_json()
+        # annotate offers exactly the registered 2-class models on disk (what
+        # /api/label/annotate accepts): not the 1-class snail annotator, not
+        # unregistered files.
+        self.assertEqual([m["name"] for m in ann["models"]],
+                         ["shrimp_snail_4tile_v2.pt"])
+        # eval lists every .pt on disk, registered first.
+        self.assertEqual([m["name"] for m in ev["models"]],
+                         ["shrimp_snail_4tile_v2.pt", "snail_annotator_416.pt",
+                          "b_free.pt"])
+        # the old one-off endpoint is gone; /api/models is the only list API.
+        self.assertEqual(self.client.get("/api/eval/models").status_code, 404)
+
+        # nothing on disk -> empty annotate list
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(state, "REPO", tmp):
+            ann = self.client.get("/api/models?scope=annotate").get_json()
+        self.assertEqual(ann["models"], [])
 
     def test_label_page_carries_initial_clip_and_static_assets(self):
         html = self.client.get("/label?clip=demo").get_data(as_text=True)
@@ -200,6 +248,66 @@ class WebTests(unittest.TestCase):
             self.assertAlmostEqual(float(cy), 0.5)
             self.assertAlmostEqual(float(w), 1.0)
             self.assertAlmostEqual(float(h), 1.0)
+
+    def test_label_pending_filter_and_unmark_on_save_skip(self):
+        with _TempDataset() as ds:
+            ds.add_frame("seeded.jpg")
+            ds.add_frame("human.jpg")
+            ds.add_frame("negative.jpg")
+            ds.add_frame("fresh.jpg")
+            ds.seed("seeded.jpg", "human.jpg")   # human.jpg was seeded, then corrected
+            box = [{"x1": 10, "y1": 10, "x2": 40, "y2": 40, "cls": 0}]
+            self.client.post("/api/label/save", json={"name": "seeded.jpg", "boxes": box})
+            self.client.post("/api/label/save", json={"name": "human.jpg", "boxes": box})
+            self.client.post("/api/label/skip", json={"name": "negative.jpg"})
+
+            # save removed both frames from the manifest; skip never added one
+            with open(ds.seeded) as f:
+                self.assertEqual(f.read(), "")
+
+            # re-seed one frame to exercise the filter
+            ds.seed("seeded.jpg")
+            r = self.client.get("/api/label/frames?mode=review").get_json()
+            self.assertEqual(r["frames"], ["human.jpg", "seeded.jpg"])
+            r = self.client.get(
+                "/api/label/frames?mode=review&pending=1").get_json()
+            self.assertEqual(r["frames"], ["seeded.jpg"])
+            self.assertEqual(r["pending"], 1)
+            # label mode ignores pending; empty labels are not "proofread" frames
+            r = self.client.get("/api/label/frames?pending=1").get_json()
+            self.assertEqual(r["frames"], ["fresh.jpg"])
+            # pending is ignored for clip sets (manifest covers the default set)
+            os.makedirs(os.path.join(ds.clips, "demo", "images"))
+            os.makedirs(os.path.join(ds.clips, "demo", "labels"))
+            cv2.imwrite(os.path.join(ds.clips, "demo", "images", "c1.jpg"),
+                        np.full((80, 100, 3), 180, dtype=np.uint8))
+            with open(os.path.join(ds.clips, "demo", "labels", "c1.txt"), "w") as f:
+                f.write("0 0.5 0.5 0.2 0.2\n")
+            r = self.client.get(
+                "/api/label/frames?clip=demo&mode=review&pending=1").get_json()
+            self.assertEqual(r["frames"], ["c1.jpg"])
+            self.assertEqual(r["pending"], 0)
+
+            # skipping a seeded frame also unmarks it
+            self.client.post("/api/label/skip", json={"name": "seeded.jpg"})
+            with open(ds.seeded) as f:
+                self.assertEqual(f.read(), "")
+            r = self.client.get(
+                "/api/label/frames?mode=review&pending=1").get_json()
+            self.assertEqual(r["frames"], [])
+            self.assertEqual(r["pending"], 0)
+
+    def test_seeded_manifest_does_not_disturb_counts(self):
+        with _TempDataset() as ds:
+            ds.add_frame("frame1.jpg")
+            ds.seed("frame1.jpg")
+            self.client.post("/api/label/save", json={
+                "name": "frame1.jpg",
+                "boxes": [{"x1": 1, "y1": 1, "x2": 9, "y2": 9, "cls": 0}]})
+            q = self.client.get("/api/label/frames").get_json()
+            self.assertEqual(q["frames"], [])
+            self.assertEqual(q["labeled"], 1)
+            self.assertEqual(q["total"], 1)
 
     def test_label_annotate_rejects_unregistered_model(self):
         with _TempDataset() as ds:

@@ -180,6 +180,21 @@ MODEL_CONFIGS = {
         CLASSES=2, CONF_SNAIL=0.25,
         MOTION_GATE_TINY_MAX=40,
     ),
+    # 4-tile v7 (2026-11-16): kernel v7 retrain on the verified-labels-only
+    # dataset (lufre1/shrimp-in-domain-4tile-v6-verified, 778 proofread frames).
+    # Trained at the identical v2 layout (2x2 @ 640 over the 5%-trimmed frame),
+    # so it gets the same profile. Added ALONGSIDE v2 (still the live default)
+    # for A/B testing via the dashboard dropdown. Eval class-0 F1 0.902 vs
+    # 0.883 for v2 on the frozen 55-frame split.
+    "shrimp_snail_4tile_v7.pt": dict(
+        ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
+        TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=640,
+        TRIM=0.05,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        CONF_SHRIMP=0.5,
+        CLASSES=2, CONF_SNAIL=0.25,
+        MOTION_GATE_TINY_MAX=40,
+    ),
     # Snail annotator (1-class snail; the /label aid run by annotate_snails.py).
     # Trained at the legacy 8x2 @ 416 layout — kept as its own entry so the
     # annotator still runs at its true training layout now that the retired
@@ -441,26 +456,37 @@ def detect_tiled(model, img, on_tile=None, tile_indices=None):
                       on_tile=on_tile, tile_indices=tile_indices)
 
 
-def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
-    """Dedicated inference for shrimp_snail_4tile_v2.pt: the frame trimmed 5%
-    on all four sides, a 2x2 grid over the trimmed frame, IMGSZ 640, and that
-    model's own conf ladder. Self-contained: always runs at this model's
-    training layout regardless of the active module-global profile. The
+def _make_4tile_trimmed_detect(model_name):
+    """Dedicated inference for a trimmed 4-tile model: the frame trimmed per
+    the model's own TRIM, a 2x2 grid over the trimmed frame at its IMGSZ, and
+    that model's own conf ladder. Self-contained: always runs at the model's
+    registry profile regardless of the active module-global profile. The
     effective (UI-override-aware) thresholds are copied in so the live
     confidence sliders still apply."""
-    profile = dict(MODEL_CONFIGS["shrimp_snail_4tile_v2.pt"])
-    profile["CONF_SHRIMP"] = active_conf_shrimp()
-    profile["CONF_SNAIL"] = active_conf_snail()
-    return _run_tiled(model, img, profile,
-                      on_tile=on_tile, tile_indices=tile_indices)
+    def fn(model, img, on_tile=None, tile_indices=None):
+        profile = dict(MODEL_CONFIGS[model_name])
+        profile["CONF_SHRIMP"] = active_conf_shrimp()
+        profile["CONF_SNAIL"] = active_conf_snail()
+        return _run_tiled(model, img, profile,
+                          on_tile=on_tile, tile_indices=tile_indices)
+    return fn
+
+
+def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
+    """Dedicated inference for shrimp_snail_4tile_v2.pt (shared trimmed-4-tile
+    factory; kept as a named wrapper)."""
+    return _make_4tile_trimmed_detect("shrimp_snail_4tile_v2.pt")(
+        model, img, on_tile=on_tile, tile_indices=tile_indices)
 
 
 # Dedicated per-model inference registry: a model whose geometry differs from
 # the generic path has an entry here, and detect_for() dispatches to it;
 # models without one use the generic detect_tiled() at their set_config()
-# profile. (2026-11-05: only the 4-tile v2 model remains after retirement.)
+# profile. (2026-11-05: only the 4-tile v2 model remained after retirement;
+# 2026-11-16: v7 added alongside it for A/B testing.)
 DETECT_BY_MODEL = {
     "shrimp_snail_4tile_v2.pt": detect_snail_4tile_v2,
+    "shrimp_snail_4tile_v7.pt": _make_4tile_trimmed_detect("shrimp_snail_4tile_v7.pt"),
 }
 
 

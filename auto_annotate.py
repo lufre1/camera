@@ -6,18 +6,28 @@ tiled detection the live stream uses (shrimp_tiled.py) and writes:
 
   shrimp_dataset/labels/<name>.txt    YOLO-format labels (class 0, normalized)
   shrimp_dataset/annotated/<name>.jpg visual review copy
+  shrimp_dataset/seeded.txt           frame names seeded here, pending proofread
 
-WARNING: the model produces false positives on wide tank shots. Treat the
-generated labels as a STARTING POINT: review shrimp_dataset/annotated/ and
-fix/delete wrong boxes in shrimp_dataset/labels/ before training.
+EXTEND-ONLY BY DEFAULT: frames that already have a label file (human-corrected
+or confirmed negative) are NEVER overwritten — pass --overwrite to allow it.
+Frames with no box above the conf gate are LEFT UNLABELED (no empty label file
+is written) — the user reviews those as negatives in /label.
 
-Frames with no box above --min-conf are LEFT UNLABELED (no empty label file is
-written) — the user reviews those as negatives.
+Seeded frames are recorded in shrimp_dataset/seeded.txt; saving/skipping them
+in /label removes them, and the /label "needs proofread" filter lists what is
+left. The manifest is derived state (gitignored) and never read by
+pack_dataset.py.
+
+WARNING: the model produces false positives on wide tank shots (especially
+snails at low conf). Treat the generated labels as a STARTING POINT: use the
+"⏳ needs proofread" filter in /label and fix/delete wrong boxes before
+training.
 
 Usage:
-    python auto_annotate.py --only-missing --min-conf 0.60
-        # --only-missing: skip frames that already have a label file
-        # --min-conf: drop model boxes below this confidence (default 0.5)
+    python auto_annotate.py --min-conf 0.30 --min-conf-snail 0.45
+        # --min-conf: shrimp (class 0) conf gate (default 0.5)
+        # --min-conf-snail: snail (class 1) conf gate (default = --min-conf)
+        # --overwrite: re-label frames that already have a label file
 """
 import argparse
 import cv2
@@ -28,7 +38,25 @@ from ultralytics import YOLO
 import shrimp_tiled
 
 ROOT = "shrimp_dataset"
+SEEDED_MANIFEST = os.path.join(ROOT, "seeded.txt")
 MODEL = "shrimp_snail_4tile_v2.pt"
+
+
+def mark_seeded(name):
+    """Record a seeded frame as pending proofreading (dedup, atomic rewrite)."""
+    try:
+        with open(SEEDED_MANIFEST) as f:
+            names = {line.strip() for line in f if line.strip()}
+    except OSError:
+        names = set()
+    if name in names:
+        return
+    names.add(name)
+    tmp = SEEDED_MANIFEST + ".tmp"
+    with open(tmp, "w") as f:
+        for n in sorted(names):
+            f.write(n + "\n")
+    os.replace(tmp, SEEDED_MANIFEST)
 
 
 def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int,
@@ -42,11 +70,22 @@ def xyxy_to_yolo(x1: float, y1: float, x2: float, y2: float, W: int, H: int,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--only-missing", action="store_true",
-                    help="skip frames that already have a label file")
+    ap.add_argument("--only-missing", action="store_true", default=True,
+                    help="skip frames that already have a label file (DEFAULT; "
+                         "--overwrite disables this)")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="re-label frames that already have a label file "
+                         "(off by default — corrected annotations are kept)")
     ap.add_argument("--min-conf", type=float, default=0.5,
-                    help="drop model boxes below this confidence (default 0.5)")
+                    help="drop shrimp (class 0) boxes below this confidence "
+                         "(default 0.5)")
+    ap.add_argument("--min-conf-snail", type=float, default=None,
+                    help="drop snail (class 1) boxes below this confidence "
+                         "(default: same as --min-conf)")
     args = ap.parse_args()
+    skip_existing = args.only_missing and not args.overwrite
+    min_conf_snail = args.min_conf if args.min_conf_snail is None \
+        else args.min_conf_snail
 
     os.makedirs(f"{ROOT}/labels", exist_ok=True)
     os.makedirs(f"{ROOT}/annotated", exist_ok=True)
@@ -60,7 +99,7 @@ def main() -> int:
     for p in files:
         name = os.path.splitext(os.path.basename(p))[0]
         label_path = f"{ROOT}/labels/{name}.txt"
-        if args.only_missing and os.path.exists(label_path):
+        if skip_existing and os.path.exists(label_path):
             skipped += 1
             continue
         img = cv2.imread(p)
@@ -68,23 +107,32 @@ def main() -> int:
             print(f"unreadable: {p}")
             continue
         H, W = img.shape[:2]
-        dets = [d for d in shrimp_tiled.detect_tiled(model, img)
-                if d[0] >= args.min_conf]
+        dets = [d for d in shrimp_tiled.detect_for(MODEL, model, img)
+                if d[0] >= (min_conf_snail if d[1] == 1 else args.min_conf)]
         if not dets:
             # never write an empty label file — leave the frame unlabeled
             unlabeled += 1
-            print(f"{name}: 0 box(es) at conf>={args.min_conf} — left unlabeled")
+            print(f"{name}: 0 box(es) above the conf gate — left unlabeled")
             continue
         total_boxes += len(dets)
         written += 1
-        with open(label_path, "w") as f:
+        tmp = label_path + ".tmp"
+        with open(tmp, "w") as f:
             for _c, _cls, x1, y1, x2, y2 in dets:
                 f.write(xyxy_to_yolo(x1, y1, x2, y2, W, H, cls=int(_cls)) + "\n")
+        os.replace(tmp, label_path)
+        mark_seeded(os.path.basename(p))
         cv2.imwrite(f"{ROOT}/annotated/{name}.jpg",
                     shrimp_tiled.annotate(img, dets))
         print(f"{name}: {len(dets)} box(es)")
+    try:
+        with open(SEEDED_MANIFEST) as f:
+            pending_n = sum(1 for line in f if line.strip())
+    except OSError:
+        pending_n = 0
     print(f"done: {written} labeled, {unlabeled} left unlabeled (no boxes), "
-          f"{skipped} skipped (already labeled), {total_boxes} boxes "
+          f"{skipped} skipped (already labeled), {total_boxes} boxes, "
+          f"{pending_n} awaiting proofread in /label (⏳ filter) "
           f"(REVIEW before training!)")
     return 0
 
