@@ -65,11 +65,18 @@ class WebTests(unittest.TestCase):
         shrimp_tiled.set_snail_conf_override(None)
 
     def test_pages_render(self):
-        for path in ("/", "/cam", "/label", "/eval", "/compare"):
+        for path in ("/", "/cam", "/pi3", "/label", "/eval", "/compare"):
             with self.subTest(path=path):
                 r = self.client.get(path)
                 self.assertEqual(r.status_code, 200)
                 self.assertEqual(r.mimetype, "text/html")
+
+    def test_previews_link_to_fullscreen_pages(self):
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('href="/cam" class="preview-link"', html)
+        self.assertIn('href="/pi3" class="preview-link"', html)
+        pi3 = self.client.get("/pi3").get_data(as_text=True)
+        self.assertIn('src="/pi3_feed"', pi3)
 
     def test_index_offers_only_live_models(self):
         html = self.client.get("/").get_data(as_text=True)

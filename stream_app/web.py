@@ -70,6 +70,10 @@ def create_app():
     def cam_page():
         return render_template("cam.html")
 
+    @app.route("/pi3")
+    def pi3_page():
+        return render_template("pi3.html")
+
     @app.route("/video_feed")
     def video_feed():
         sock = request.environ.get("werkzeug.socket")

@@ -12,3 +12,7 @@
         .meter { height: 8px; background: #e2e6ea; border-radius: 4px; overflow: hidden; margin-top: 4px;}
         .meter > div { height: 100%; width: 0%; background: #007bff; transition: width 0.5s ease; }
         .meter-offline > div { background: #dc3545; }
+        .preview-link { display: block; position: relative; cursor: pointer; }
+        .preview-link:hover { outline: 3px solid #007bff; outline-offset: -3px; }
+        .preview-link::after { content: "⛶ Fullscreen"; position: absolute; right: 10px; bottom: 10px; background: rgba(0,0,0,0.6); color: #fff; padding: 4px 10px; border-radius: 6px; font-family: Arial, sans-serif; font-size: 0.9em; opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+        .preview-link:hover::after { opacity: 1; }
