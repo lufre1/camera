@@ -6,6 +6,9 @@
     <script src="/static/theme.js"></script>
     <link rel="stylesheet" href="/static/theme.css">
     <style>
+        /* Labeling wants the biggest possible frame: use the full content
+           width instead of the dashboard's --maxw cap. */
+        .content { max-width: none; }
         /* Full-width stage: inline-block would shrink-wrap to the preview's
            intrinsic width (1920px) instead of filling the screen. */
         #stage { display: block; width: 100%; }
