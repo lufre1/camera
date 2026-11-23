@@ -1,10 +1,137 @@
-/* Shared dark theme for the /label and /eval pages. */
-body { font-family: Arial, sans-serif; margin: 20px; background: #1e1e24; color: #eee; }
+/* theme.css — single source of truth for colors and base components.
+   Every page links this file; templates/static CSS must use the tokens
+   below instead of hard-coded hex values. Light is the default;
+   static/theme.js sets data-theme="dark" pre-paint (OS preference or
+   the persisted toggle choice). */
+
+:root {
+    --bg: #f4f4f9;
+    --surface: #ffffff;
+    --surface-2: #eceff3;
+    --text: #1c1e24;
+    --text-dim: #5b6270;
+    --border: #d8dce4;
+    --accent: #0b6bcb;
+    --accent-soft: rgba(11, 107, 203, 0.12);
+    --on-accent: #ffffff;
+    --danger: #c92a2a;
+    --ok: #2b8a3e;
+    /* semantic detection colors (also used by overlay.js) */
+    --det-shrimp: #ff3b30;
+    --det-snail: #4da6ff;
+    --det-b: #00e676;
+    --radius: 8px;
+    --gap: 12px;
+    --maxw: 960px;
+    --shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
+    /* on-video elements (stream stage, hover badge, crumb chip) sit on a
+       always-black video, so they keep fixed dark values in both themes */
+    --video-bg: #000;
+    --on-video: rgba(0, 0, 0, 0.6);
+    --on-video-text: #fff;
+}
+
+:root[data-theme="dark"] {
+    --bg: #1e1e24;
+    --surface: #262630;
+    --surface-2: #343a46;
+    --text: #ececf1;
+    --text-dim: #9aa0ae;
+    --border: #444a57;
+    --accent: #4da6ff;
+    --accent-soft: rgba(77, 166, 255, 0.15);
+    --on-accent: #10151c;
+    --danger: #ff6b6b;
+    --ok: #51cf66;
+    --shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+}
+
+* { box-sizing: border-box; }
+
+body {
+    font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+}
+
 h2 { margin: 0 0 12px; }
-h2 a { font-size: 14px; color: #4da6ff; text-decoration: none; }
-button { padding: 8px 14px; cursor: pointer; border: none; border-radius: 6px; font-weight: bold; font-size: 14px; }
-button:hover { filter: brightness(1.15); }
-.nav { background: #343a46; color: #fff; }
+h3 { margin: 0 0 8px; font-size: 1em; }
+a { color: var(--accent); }
+.dim { color: var(--text-dim); font-size: 0.85em; font-style: normal; }
+
+.wrap { max-width: var(--maxw); margin: 0 auto; padding: 16px; }
+
+/* Shared header */
+.site-header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 10px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+}
+.site-header .brand { font-weight: 700; }
+.site-header nav { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
+.site-header nav a {
+    color: var(--text-dim); text-decoration: none; font-weight: 600;
+    padding: 6px 10px; border-radius: 6px; font-size: 14px;
+}
+.site-header nav a:hover { background: var(--surface-2); color: var(--text); }
+.site-header nav a.active { background: var(--accent-soft); color: var(--accent); }
+
+/* Controls */
+button {
+    padding: 8px 14px; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--surface-2); color: var(--text);
+    font-weight: 600; font-size: 14px;
+}
+button:hover { filter: brightness(1.08); }
+button:disabled { opacity: 0.5; cursor: wait; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+button.nav, button.warn, button.size { background: var(--surface-2); color: var(--text); }
+button.size { padding: 4px 10px; font-size: 13px; }
+.preset.active { outline: 3px solid var(--accent); }
+
+select, input[type="number"], input[type="text"] {
+    background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px;
+}
+input[type="range"] { accent-color: var(--accent); }
+
+.card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 16px; margin-bottom: var(--gap);
+}
+
+.bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+
+kbd { background: var(--surface-2); padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+code { background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+
+/* Label / eval stage */
 #stage { position: relative; display: inline-block; max-width: 100%; }
-#frame { display: block; width: 100%; height: auto; border: 2px solid #444; border-radius: 6px; }
-#status { font-size: 14px; color: #9aa; }
+#frame { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 6px; }
+#status { font-size: 14px; color: var(--text-dim); }
+
+/* Fullscreen stream pages (/cam, /pi3) */
+body.fullscreen {
+    margin: 0; background: var(--video-bg);
+    display: flex; justify-content: center; align-items: center;
+    height: 100vh; overflow: hidden;
+}
+body.fullscreen .stream-container { position: relative; display: inline-block; }
+body.fullscreen .stream-container img { max-width: 100vw; max-height: 100vh; display: block; }
+body.fullscreen #shrimpOverlay {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none;
+}
+.crumb {
+    position: absolute; top: 15px; left: 15px; z-index: 999;
+    background: var(--on-video); color: var(--on-video-text);
+    padding: 10px 15px; border-radius: 6px;
+    backdrop-filter: blur(4px);
+}
+.crumb a { color: var(--det-snail); text-decoration: none; font-weight: bold; }
+.crumb a:hover { text-decoration: underline; }
+.crumb span { color: var(--on-video-text); opacity: 0.8; margin-left: 5px; }

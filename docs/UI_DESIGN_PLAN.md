@@ -2,6 +2,8 @@
 
 Branch: `design/harmonious-minimal-ui` (this document is the plan; implementation follows on this branch).
 
+Status: **implemented 2026-11-23** — all 43 tests pass; visual layer only, no JS/route changes.
+
 ## Current state (what hurts glanceability today)
 
 | Page | Template | Styling today |
@@ -29,7 +31,7 @@ One minimal design system across all six pages: calm surfaces, one accent color,
 
 - New shared Jinja include `templates/_header.html`: page title, nav (Dashboard · Cam · Label · Eval · Compare), theme toggle. Included by all six templates.
 - Dashboard (`index.html` + `dashboard.css`): single column, max-width ~960px, order = **header → live stream stage → one control card** (grouped rows: Detection, Model, System stats, Shrimp stats) → Pi 3 stage. All inline styles removed; stat meters become compact chips in a grid. Stream borders go from `3px solid #333` to `1px solid var(--border)` with `var(--radius)`.
-- `/cam` / `/pi3`: keep the fullscreen black stage, but breadcrumb chip and overlay badge use tokens + header include.
+- `/cam` / `/pi3`: keep the fullscreen black stage with a floating token-based breadcrumb chip (`.crumb` in `theme.css`); no header bar on fullscreen pages.
 - `/label` / `/eval` / `/compare`: replace hard-coded hex values with the same tokens so light mode works there too; keep their current dark-first feel via the media query.
 
 ## Scope guardrails (YAGNI)

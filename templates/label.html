@@ -3,49 +3,43 @@
 <head>
     <meta charset="utf-8">
     <title>Label Shrimp</title>
+    <script src="/static/theme.js"></script>
     <link rel="stylesheet" href="/static/theme.css">
     <style>
-        .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
         /* Full-width stage: inline-block would shrink-wrap to the preview's
            intrinsic width (1920px) instead of filling the screen. */
         #stage { display: block; width: 100%; }
-        button:disabled { opacity: .5; cursor: wait; }
-        .primary { background: #28a745; color: white; }
-        .warn { background: #6c757d; color: white; }
-        .danger { background: #dc3545; color: white; }
-        .size { background: #343a46; color: #fff; }
-        .preset.active { outline: 3px solid #ffc107; }
         #overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
-        #progress { height: 10px; background: #343a46; border-radius: 5px; overflow: hidden; width: 320px; }
-        #progress > div { height: 100%; background: #28a745; width: 0%; transition: width .3s; }
-        kbd { background: #343a46; padding: 1px 6px; border-radius: 4px; font-size: 12px; }
-        #hint { font-size: 13px; color: #889; }
-        code { background: #2a2a33; padding: 1px 5px; border-radius: 4px; }
+        #progress { height: 10px; background: var(--surface-2); border-radius: 5px; overflow: hidden; width: 320px; }
+        #progress > div { height: 100%; background: var(--ok); width: 0%; transition: width .3s; }
+        #hint { font-size: 13px; color: var(--text-dim); }
     </style>
 </head>
 <body data-initial-clip="{{ initial_clip }}">
-    <h2>🦐 Label Shrimp <a href="/">← Dashboard</a></h2>
+{% set active_page = "label" %}
+{% include "_header.html" %}
+<main class="wrap">
     <div class="bar">
         <div id="progress"><div id="progressBar"></div></div>
         <span id="status">loading…</span>
     </div>
     <div class="bar">
-        <label for="clipSel" style="font-size:13px;color:#9aa">Label set:</label>
-        <select id="clipSel" style="padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+        <label for="clipSel" class="dim">Label set:</label>
+        <select id="clipSel">
             <option value="">Default (in-domain raw)</option>
         </select>
         <button class="size" id="btnReload">↻ Reload</button>
-        <button class="size" id="btnMode" style="background:#6f42c1;color:#fff;">Review labeled</button>
-        <label style="font-size:13px;color:#9aa;margin-left:8px"><input type="checkbox" id="chkSnails"> 🐌 with snails</label>
-        <label style="font-size:13px;color:#9aa;margin-left:8px" title="Auto-seeded frames not yet saved/skipped in this UI (shrimp_dataset/seeded.txt)"><input type="checkbox" id="chkPending"> ⏳ needs proofread (auto-seeded)</label>
+        <button class="size" id="btnMode">Review labeled</button>
+        <label class="dim" title=""><input type="checkbox" id="chkSnails"> 🐌 with snails</label>
+        <label class="dim" title="Auto-seeded frames not yet saved/skipped in this UI (shrimp_dataset/seeded.txt)"><input type="checkbox" id="chkPending"> ⏳ needs proofread (auto-seeded)</label>
     </div>
     <div class="bar">
-        <label for="annModel" style="font-size:13px;color:#9aa">Annotate model:</label>
-        <select id="annModel" style="padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none"></select>
-        <label for="annConfShrimp" style="font-size:13px;color:#9aa">Shrimp conf:</label>
-        <input id="annConfShrimp" type="number" min="0" max="1" step="0.05" style="width:64px;padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
-        <label for="annConfSnail" style="font-size:13px;color:#9aa">Snail conf:</label>
-        <input id="annConfSnail" type="number" min="0" max="1" step="0.05" style="width:64px;padding:6px;border-radius:6px;background:#343a46;color:#eee;border:none">
+        <label for="annModel" class="dim">Annotate model:</label>
+        <select id="annModel"></select>
+        <label for="annConfShrimp" class="dim">Shrimp conf:</label>
+        <input id="annConfShrimp" type="number" min="0" max="1" step="0.05" style="width:64px">
+        <label for="annConfSnail" class="dim">Snail conf:</label>
+        <input id="annConfSnail" type="number" min="0" max="1" step="0.05" style="width:64px">
         <button class="primary" id="btnAnnotate">🧠 Annotate</button>
     </div>
     <div class="bar">
@@ -55,16 +49,16 @@
         <button class="warn" id="btnSkip">⏭ Skip — no shrimp (S)</button>
         <button class="warn" id="btnUndo">↩ Undo (U)</button>
         <button class="danger" id="btnClear">Clear (C)</button>
-        <button id="btnClass" style="background:#ff3b30;color:#fff;">🦐 Shrimp (0)</button>
+        <button id="btnClass">🦐 Shrimp (0)</button>
         <button id="btnCapture">📷 Capture new frame</button>
         <button id="btnCapture5">📷 Capture 5 (burst)</button>
-        <span style="margin-left:12px">Box size:</span>
+        <span class="dim" style="margin-left:12px">Box size:</span>
         <button class="size preset" data-w="120" data-h="70">S 120×70</button>
         <button class="size preset active" data-w="200" data-h="110">M 200×110</button>
         <button class="size preset" data-w="320" data-h="160">L 320×160</button>
         <button class="size" id="btnGrow">+10</button>
         <button class="size" id="btnShrink">−10</button>
-        <span id="sizeLabel" style="font-size:13px;color:#9aa"></span>
+        <span id="sizeLabel" class="dim"></span>
     </div>
     <div id="stage">
         <img id="frame" alt="" crossorigin="anonymous">
@@ -85,6 +79,7 @@
         before the first train to hold out 10%), then <code>--push</code> to Kaggle and run the
         fine-tune (see handoff notes in the repo).</p>
     </div>
+</main>
 <script src="/static/label.js"></script>
 </body>
 </html>

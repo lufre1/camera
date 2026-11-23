@@ -3,9 +3,9 @@
 <head>
     <meta charset="utf-8">
     <title>Eval Split</title>
+    <script src="/static/theme.js"></script>
     <link rel="stylesheet" href="/static/theme.css">
     <style>
-        .bar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
         .layer { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
         .legend { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; font-size: 14px; }
         .legend label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
@@ -13,16 +13,18 @@
     </style>
 </head>
 <body>
-    <h2>🧪 Eval Split <a href="/">← Dashboard</a></h2>
+{% set active_page = "eval" %}
+{% include "_header.html" %}
+<main class="wrap">
     <div class="bar">
         <button class="nav" id="btnPrev">← Prev</button>
         <button class="nav" id="btnNext">Next →</button>
         <span id="status">loading…</span>
     </div>
     <div class="bar legend">
-        <label><input type="checkbox" id="chkOld" checked><span class="swatch" style="background:#ff3b30"></span> Model A</label>
-        <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:#00e676"></span> Model B</label>
-        <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:#4da6ff"></span> Ground truth</label>
+        <label><input type="checkbox" id="chkOld" checked><span class="swatch" style="background:var(--det-shrimp)"></span> Model A</label>
+        <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:var(--det-b)"></span> Model B</label>
+        <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:var(--det-snail)"></span> Ground truth</label>
     </div>
     <div class="bar">
         <label>Model A: <select id="selOld"></select></label>
@@ -34,6 +36,7 @@
         <img id="layerNew" class="layer" alt="" style="display:none">
         <img id="layerGt" class="layer" alt="" style="display:none">
     </div>
+</main>
 <script src="/static/eval.js"></script>
 </body>
 </html>
