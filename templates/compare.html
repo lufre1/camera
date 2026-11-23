@@ -18,9 +18,8 @@
 </head>
 <body>
 {% set active_page = "compare" %}
-{% include "_header.html" %}
-<main class="wrap">
-    <h1>CONF comparison</h1>
+{% set page_title = "CONF Comparison" %}
+{% include "_shell_open.html" %}
     <div class="legend">RED = conf 0.10 &nbsp; GREEN = conf 0.25 &nbsp; BLUE = ground truth</div>
     {% if files %}
     <div class="grid">
@@ -31,6 +30,6 @@
     {% else %}
     <p>No comparison images in <code>compare_out/</code>.</p>
     {% endif %}
-</main>
+{% include "_shell_close.html" %}
 </body>
 </html>

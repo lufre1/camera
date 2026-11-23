@@ -14,8 +14,8 @@
 </head>
 <body>
 {% set active_page = "eval" %}
-{% include "_header.html" %}
-<main class="wrap">
+{% set page_title = "Eval Split" %}
+{% include "_shell_open.html" %}
     <div class="bar">
         <button class="nav" id="btnPrev">← Prev</button>
         <button class="nav" id="btnNext">Next →</button>
@@ -36,7 +36,7 @@
         <img id="layerNew" class="layer" alt="" style="display:none">
         <img id="layerGt" class="layer" alt="" style="display:none">
     </div>
-</main>
+{% include "_shell_close.html" %}
 <script src="/static/eval.js"></script>
 </body>
 </html>

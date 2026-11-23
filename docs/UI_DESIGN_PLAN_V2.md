@@ -4,6 +4,10 @@ Branch: `design/harmonious-minimal-ui`. Reference: Figma Community
 ["Dashboard" by zmohamedalijinna](https://www.figma.com/community/file/1048559673287861086/dashboard)
 (free dashboard template, Dec 2021).
 
+Status: **implemented 2026-11-23** — all 43 tests pass; visual layer only
+(sidebar shell, KPI cards, pill/switch styling via existing `data-on`),
+no JS logic or route changes.
+
 > Note: figma.com is bot-walled, so the preview image could not be fetched
 > automatically. The plan below captures that file's design language (sidebar
 > shell + top bar, KPI stat cards, one hero card, soft elevation, rounded

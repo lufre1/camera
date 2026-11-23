@@ -17,8 +17,8 @@
 </head>
 <body data-initial-clip="{{ initial_clip }}">
 {% set active_page = "label" %}
-{% include "_header.html" %}
-<main class="wrap">
+{% set page_title = "Label Shrimp" %}
+{% include "_shell_open.html" %}
     <div class="bar">
         <div id="progress"><div id="progressBar"></div></div>
         <span id="status">loading…</span>
@@ -79,7 +79,7 @@
         before the first train to hold out 10%), then <code>--push</code> to Kaggle and run the
         fine-tune (see handoff notes in the repo).</p>
     </div>
-</main>
+{% include "_shell_close.html" %}
 <script src="/static/label.js"></script>
 </body>
 </html>

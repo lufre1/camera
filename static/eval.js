@@ -69,7 +69,7 @@ async function init() {
         }
     }
     selOld.value = names.includes('yolo11n.pt') ? 'yolo11n.pt' : (names[0] || '');
-    selNew.value = names.includes('shrimp_snail_4tile_v2.pt') ? 'shrimp_snail_4tile_v2.pt' : (names[0] || '');
+    selNew.value = names.includes('shrimp_snail_4tile_v7.pt') ? 'shrimp_snail_4tile_v7.pt' : (names[0] || '');
     selOld.onchange = loadFrame;
     selNew.onchange = loadFrame;
     if (!frames.length) { document.getElementById('status').innerText = 'no eval frames'; return; }
