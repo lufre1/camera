@@ -31,6 +31,11 @@ shrimp_dataset/*
 shrimp_dataset/eval/*
 !shrimp_dataset/eval/labels/
 !shrimp_dataset/eval/labels/*.txt
+!shrimp_dataset/eval2/
+shrimp_dataset/eval2/*
+!shrimp_dataset/eval2/labels/
+!shrimp_dataset/eval2/labels/*.txt
+!shrimp_dataset/eval2/MANIFEST.json
 shrimp_in_domain/
 shrimp_in_domain_*/
 shrimp_snail_bootstrap_*/

@@ -94,6 +94,7 @@ def create_app():
                           flush=True)
                     state.model = state.load_model(state.current_model_name)
                     shrimp_tiled.set_config(state.current_model_name)
+                    state.apply_conf_sidecar(state.current_model_name)
             else:
                 print("Unloading YOLO to free RAM...", flush=True)
                 state.model = None
@@ -161,6 +162,7 @@ def create_app():
                 state.model = loaded
                 state.current_model_name = name
                 shrimp_tiled.set_config(name)
+                state.apply_conf_sidecar(name)
             return jsonify({"status": "success", "model": state.current_model_name})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)}), 500

@@ -10,11 +10,13 @@ inference resolution, re-projecting labels into crop coordinates. Splits
 80/20 stratified on (illumination modality x positive/negative) so the val
 split contains all lighting conditions (dim + bright) and both classes, and
 writes shrimp_in_domain/{train,val}/{images,labels} + dataset_metadata.json.
-Frames in shrimp_dataset/eval/ (the held-out set) are excluded from training.
+Frames in shrimp_dataset/eval*/ (the held-out sets: legacy eval/ + the larger
+stratified eval2/) are excluded from training.
 
 Usage:
     python3 pack_dataset.py                 # dry run: build folder, print next steps
     python3 pack_dataset.py --carve-eval    # first hold out 10% (both classes) into shrimp_dataset/eval/
+    python3 pack_dataset.py --carve-eval2   # build the larger stratified eval2/ (eval/ copy + 120 new)
     python3 pack_dataset.py --push          # also `kaggle datasets create -p shrimp_in_domain`
     python3 pack_dataset.py --weights       # also package the deployed model as best.pt dataset
                                             # (second Kaggle dataset the v2 training script needs)
@@ -41,6 +43,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 RAW = os.path.join(ROOT, "shrimp_dataset", "raw")
 LABELS = os.path.join(ROOT, "shrimp_dataset", "labels")
 EVAL = os.path.join(ROOT, "shrimp_dataset", "eval")
+EVAL2 = os.path.join(ROOT, "shrimp_dataset", "eval2")
 OUT = os.path.join(ROOT, "shrimp_in_domain")
 WEIGHTS_OUT = os.path.join(ROOT, "shrimp_weights_v1")
 # Training images are tiled ROI crops at the same resolution the live tiler
@@ -113,24 +116,32 @@ def kaggle_user():
         return "lufre1"
 
 
+def eval_stems():
+    """Stems of every held-out eval split: shrimp_dataset/eval*/images (the
+    legacy 55-frame eval/ plus the larger stratified eval2/). All of them are
+    excluded from training so no held-out frame ever leaks into a pack."""
+    stems = set()
+    for d in sorted(glob.glob(os.path.join(ROOT, "shrimp_dataset",
+                                            "eval*", "images"))):
+        for f in os.listdir(d):
+            stems.add(os.path.splitext(f)[0])
+    return stems
+
+
 def collect():
     """{stem: (img_path, label_path, is_positive)} for frames with a label file.
 
-    Frames that are part of the held-out eval set (shrimp_dataset/eval/) are
+    Frames that are part of any held-out eval set (shrimp_dataset/eval*/) are
     excluded so they never leak into training."""
     items = {}
     if not os.path.isdir(LABELS):
         return items
-    eval_stems = set()
-    if os.path.isdir(os.path.join(EVAL, "images")):
-        for f in os.listdir(os.path.join(EVAL, "images")):
-            eval_stems.add(os.path.splitext(f)[0])
+    held_out = eval_stems()
     for lf in sorted(os.listdir(LABELS)):
         if not lf.endswith(".txt"):
             continue
         stem = lf[:-4]
-        if stem in eval_stems:
-            print(f"excluding eval frame from training: {stem}")
+        if stem in held_out:
             continue
         img = None
         for ext in (".jpg", ".jpeg", ".png"):
@@ -189,6 +200,175 @@ def carve_eval(items, frac=0.10, force=False):
             del items[stem]
             moved += 1
     print(f"carved {moved} frames into {EVAL}")
+
+
+# eval2 (2026-11-30): the larger, more diverse frozen eval split. The legacy
+# eval/ (55 frames) stays untouched for comparability; eval2/ = a copy of it
+# plus --eval2-target NEW frames stratified by (capture day x right-half
+# brightness x positive/negative x small-right-shrimp), because class-0 FNs
+# concentrate in small (40-80 px) boxes in the right third of the frame and
+# lighting drifts over time (the right half is often the dimmer half). With
+# ~175 frames the +/-0.03 noise band of the 55-frame split shrinks, making
+# the +0.02 deploy gate meaningful.
+EVAL2_MIN_SMALL_RIGHT = 30   # at least this many eval2 frames carry a small
+                             # (<=80 px) shrimp box in the right frame third
+
+
+def right_brightness_bucket(img):
+    """Illumination bucket of the RIGHT half of the frame (mean brightness).
+
+    The right half is the half the FN analysis flags (v10: right-third FNs),
+    and lighting drifts over days, so eval2 stratifies on the right-half
+    brightness rather than the whole-frame mean."""
+    H, W = img.shape[:2]
+    b = float(img[:, W // 2:].mean())
+    for lo, hi, name in MODALITY_BUCKETS:
+        if lo <= b < hi:
+            return name
+    return "bright"
+
+
+def _frame_stratum(stem, img_path, label_path):
+    """Stratification features of one labeled frame for the eval2 carve:
+    (day, right-half brightness bucket, positive, small-right-shrimp,
+    shrimp x-thirds present)."""
+    im = cv2.imread(img_path)
+    if im is None:
+        return None
+    H, W = im.shape[:2]
+    rb = right_brightness_bucket(im)
+    del im
+    boxes = []
+    for line in open(label_path):
+        p = line.split()
+        if len(p) >= 5:
+            cls, cx, cy, w, h = (float(v) for v in p[:5])
+            boxes.append((int(cls), cx, cy, w, h))
+    shrimp = [b for b in boxes if b[0] == 0]
+    small_right = any(min(b[3] * W, b[4] * H) <= 80 and b[1] >= 2.0 / 3.0
+                      for b in shrimp)
+    thirds = tuple(sorted({min(2, int(b[1] * 3)) for b in shrimp}))
+    return (time_bucket_of(stem), rb, bool(boxes), small_right, thirds)
+
+
+def carve_eval2(items, target_new=120, eval2=EVAL2, seed=SEED):
+    """Build shrimp_dataset/eval2/ = copy of the legacy eval/ + target_new
+    NEW stratified frames COPIED (not moved) from raw/ + labels/.
+
+    Stratification: per-day quota proportional to the day's labeled frames
+    (min 1 for days with candidates), and within each day a round-robin over
+    the (right-brightness bucket, positive, small-right-shrimp) strata so no
+    day is represented by a single lighting condition. A top-up pass then
+    guarantees >= EVAL2_MIN_SMALL_RIGHT frames with a small shrimp in the
+    right third (the FN hot zone). Picked stems are deleted from items so
+    this pack excludes them; collect() excludes them on future packs too.
+    Writes eval2/MANIFEST.json with every frame's strata."""
+    if os.path.isdir(eval2) and os.path.isdir(os.path.join(eval2, "images")) \
+            and os.listdir(os.path.join(eval2, "images")):
+        print(f"eval2/ already populated ({len(os.listdir(os.path.join(eval2, 'images')))} "
+              f"frames); kept as-is. Remove {eval2} to rebuild.")
+        for stem in eval_stems():
+            items.pop(stem, None)
+        return
+    legacy = []
+    if os.path.isdir(os.path.join(EVAL, "images")):
+        os.makedirs(os.path.join(eval2, "images"), exist_ok=True)
+        os.makedirs(os.path.join(eval2, "labels"), exist_ok=True)
+        for f in sorted(os.listdir(os.path.join(EVAL, "images"))):
+            shutil.copy2(os.path.join(EVAL, "images", f),
+                         os.path.join(eval2, "images", f))
+            stem = os.path.splitext(f)[0]
+            legacy.append(stem)
+            lf = os.path.join(EVAL, "labels", stem + ".txt")
+            if os.path.exists(lf):
+                shutil.copy2(lf, os.path.join(eval2, "labels", stem + ".txt"))
+        print(f"copied {len(legacy)} legacy eval frames into {eval2}")
+
+    rng = random.Random(seed + 2)
+    feats = {}
+    for stem, (img, lf, _pos) in items.items():
+        f = _frame_stratum(stem, img, lf)
+        if f is not None:
+            feats[stem] = (img, lf, f)
+    n = len(feats)
+    if n == 0:
+        print("no labeled frames to carve eval2 from")
+        return
+
+    # Per-day quota, proportional, min 1 per day with candidates.
+    by_day = {}
+    for stem, (img, lf, f) in feats.items():
+        by_day.setdefault(f[0], []).append(stem)
+    quota = {day: max(1, round(target_new * len(g) / n)) for day, g in by_day.items()}
+
+    picked = []
+    manifest = []
+    for day, stems in sorted(by_day.items()):
+        # Round-robin over the (rb, pos, small_right) strata within the day so
+        # each day's picks span lighting conditions and the FN hot zone.
+        strata = {}
+        for stem in stems:
+            f = feats[stem][2]
+            strata.setdefault((f[1], f[2], f[3]), []).append(stem)
+        for g in strata.values():
+            rng.shuffle(g)
+        queues = [list(g) for g in strata.values()]
+        q = quota[day]
+        i = 0
+        while len([s for s in picked if feats[s][2][0] == day]) < q and any(queues):
+            queue = queues[i % len(queues)]
+            if queue:
+                picked.append(queue.pop(rng.randrange(len(queue))))
+            i += 1
+            if i > 10 * len(queues) * (q + 1):
+                break
+
+    # Top-up: guarantee the small-right-shrimp hot zone is well represented.
+    have_small_right = sum(1 for s in picked if feats[s][2][3])
+    if have_small_right < EVAL2_MIN_SMALL_RIGHT:
+        pool = [s for s in feats if feats[s][2][3] and s not in set(picked)]
+        rng.shuffle(pool)
+        for s in pool[:EVAL2_MIN_SMALL_RIGHT - have_small_right]:
+            picked.append(s)
+    # Trim to target if quotas+top-up overshot (largest days first).
+    if len(picked) > target_new:
+        by_day_picked = {}
+        for s in picked:
+            by_day_picked.setdefault(feats[s][2][0], []).append(s)
+        excess = len(picked) - target_new
+        for day, g in sorted(by_day_picked.items(), key=lambda kv: -len(kv[1])):
+            if excess <= 0:
+                break
+            drop = min(excess, max(0, len(g) - 1))  # keep >=1 per picked day
+            for s in g[-drop:]:
+                picked.remove(s)
+                excess -= 1
+
+    os.makedirs(os.path.join(eval2, "images"), exist_ok=True)
+    os.makedirs(os.path.join(eval2, "labels"), exist_ok=True)
+    for stem in picked:
+        img, lf, f = feats[stem]
+        shutil.copy2(img, os.path.join(eval2, "images", os.path.basename(img)))
+        shutil.copy2(lf, os.path.join(eval2, "labels", os.path.basename(lf)))
+        del items[stem]
+        manifest.append({"stem": stem, "day": f[0], "right_brightness": f[1],
+                         "positive": f[2], "small_shrimp_right": f[3],
+                         "shrimp_x_thirds": list(f[4])})
+    with open(os.path.join(eval2, "MANIFEST.json"), "w") as fh:
+        json.dump({"created": "2026-11-30",
+                   "legacy_eval_frames": sorted(legacy),
+                   "new_frames": manifest,
+                   "target_new": target_new}, fh, indent=2)
+    # Coverage summary
+    rb_cov = {}
+    for m in manifest:
+        rb_cov[m["right_brightness"]] = rb_cov.get(m["right_brightness"], 0) + 1
+    day_cov = len({m["day"] for m in manifest})
+    sr = sum(1 for m in manifest if m["small_shrimp_right"])
+    print(f"carved {len(picked)} new frames into {eval2} "
+          f"(+{len(legacy)} legacy = {len(picked) + len(legacy)} total)")
+    print(f"  days covered: {day_cov}   right-brightness: {rb_cov}   "
+          f"small-shrimp-right frames: {sr}")
 
 
 def _sample_crops(img, label_path, rng):
@@ -450,14 +630,14 @@ def push(folder, meta_id, notes=None):
 def package_weights():
     """Package the current deployed model as the weights dataset the v2 script
     fine-tunes from (a Kaggle dataset containing best.pt)."""
-    src = os.path.join(ROOT, "shrimp_snail_4tile_v2.pt")
+    src = os.path.join(ROOT, "shrimp_snail_4tile_v7.pt")
     if not os.path.isfile(src):
         print(f"no {src} to package")
         return
     os.makedirs(WEIGHTS_OUT, exist_ok=True)
     shutil.copy(src, os.path.join(WEIGHTS_OUT, "best.pt"))
     meta = {
-        "title": "Shrimp Weights (shrimp_snail_4tile_v2)",
+        "title": "Shrimp Weights (shrimp_snail_4tile_v7)",
         "id": f"{kaggle_user()}/shrimp-weights-v1",
         "version": 1,
         "dataset_type": "dataset",
@@ -480,15 +660,23 @@ def main():
     ap.add_argument("--force-eval", action="store_true",
                     help="with --carve-eval, clear and rebuild a stale eval/ set "
                          "(e.g. a hand-carved all-dim one) instead of keeping it")
+    ap.add_argument("--carve-eval2", action="store_true",
+                    help="build shrimp_dataset/eval2/ = copy of eval/ + "
+                         "--eval2-target NEW frames stratified by (day, "
+                         "right-half brightness, class, small-right-shrimp); "
+                         "the larger frozen eval split used from 2026-11-30 on")
+    ap.add_argument("--eval2-target", type=int, default=120,
+                    help="number of NEW frames to add to eval2/ with "
+                         "--carve-eval2 (default 120; eval2 total = 55 + N)")
     ap.add_argument("--push", action="store_true",
                     help="push the dataset(s) to Kaggle with the kaggle CLI")
     ap.add_argument("--weights", action="store_true",
                     help="also package the deployed model as the weights dataset")
-    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt",
+    ap.add_argument("--model", default="shrimp_snail_4tile_v7.pt",
                     help="model whose tiling profile to pack for (a key of "
                          "shrimp_tiled.MODEL_CONFIGS); sets the tile layout + "
                          "resolution so training inputs match that model's "
-                         "inference. Default: shrimp_snail_4tile_v2.pt (4-tile v2).")
+                         "inference. Default: shrimp_snail_4tile_v7.pt (4-tile v2).")
     ap.add_argument("--out", default=None,
                     help="output folder for the packed dataset (default: "
                          "shrimp_in_domain_<model-stem>)")
@@ -531,6 +719,13 @@ def main():
         n_pos = sum(1 for *_, p in items.values() if p)
         if n_pos < MIN_POSITIVES:
             print(f"REFUSING: only {n_pos} positives left after carving eval. "
+                  "Label more frames first.")
+            return 1
+    if args.carve_eval2:
+        carve_eval2(items, target_new=args.eval2_target)
+        n_pos = sum(1 for *_, p in items.values() if p)
+        if n_pos < MIN_POSITIVES:
+            print(f"REFUSING: only {n_pos} positives left after carving eval2. "
                   "Label more frames first.")
             return 1
     mined_dir = None

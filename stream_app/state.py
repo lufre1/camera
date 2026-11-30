@@ -44,8 +44,7 @@ MODEL_LABELS = {
     "yolo11n.pt": "Nano (Fastest, Recommended)",
     "yolo11s.pt": "Small (Slower)",
     "yolo11m.pt": "Medium (Very Slow)",
-    "shrimp_snail_4tile_v2.pt": "Shrimp+Snail 4-tile v2 640px (2x2, 5% trim)",
-    "shrimp_snail_4tile_v7.pt": "Shrimp+Snail 4-tile v7 640px (verified labels, A/B test)",
+    "shrimp_snail_4tile_v7.pt": "Shrimp+Snail 4-tile v7 640px (2x2, 5% trim) — live default",
 }
 # Only 2-class tiled models drive the live shrimp pipeline. The 1-class snail
 # annotator also has a MODEL_CONFIGS entry, but it must not activate the live
@@ -61,7 +60,7 @@ SELECTABLE_MODELS = BASE_MODELS + tuple(TILED_MODELS)
 SHRIMP_TILED_ENABLED = True
 SHRIMP_DETECT_INTERVAL = 0.0     # no sleep between passes while a viewer is on
 SHRIMP_FULL_SWEEP_EVERY = 3      # focused passes between full-grid sweeps
-COLLECT_ENABLED = True
+COLLECT_ENABLED = False        # 2026-11-26: collection paused — proofread backlog first
 COLLECT_INTERVAL_S = 600         # seconds between saved frames while watched
 STATS_INTERVAL_S = 5
 STATS_SLOW_EVERY = 6             # Wi-Fi/temp sampling: every N stats ticks
@@ -108,6 +107,24 @@ stats_lock = Lock()
 shrimp_tiled.set_config(DEFAULT_MODEL_NAME)
 
 
+def apply_conf_sidecar(model_name):
+    """Apply a val-calibrated conf sidecar (<model>.conf.json next to the
+    .pt, written by auto_deploy on deploy) as the live per-class conf
+    overrides. Missing/invalid file = no-op, the profile defaults stay.
+    The dashboard sliders can still overwrite the overrides afterwards."""
+    p = model_path(model_name) + ".conf.json"
+    if not os.path.isfile(p):
+        return False
+    try:
+        prof = shrimp_tiled.load_conf_profile(p)
+        shrimp_tiled.apply_conf_profile(prof)
+        print(f"[state] applied conf sidecar {p}: {prof}", flush=True)
+        return True
+    except Exception as e:
+        print(f"[state] ignoring unreadable conf sidecar {p}: {e}", flush=True)
+        return False
+
+
 def is_tiled_model(name):
     """True when the model drives the live tiled shrimp pipeline."""
     return name in TILED_MODELS
@@ -116,6 +133,11 @@ def is_tiled_model(name):
 def model_path(name):
     """Resolve a model filename against the repo root (cwd-independent)."""
     return name if os.path.isabs(name) else os.path.join(REPO, name)
+
+
+# Apply the default model's conf sidecar once at import (no-op unless a
+# calibrated <model>.conf.json sits next to the live .pt).
+apply_conf_sidecar(DEFAULT_MODEL_NAME)
 
 
 def load_model(name):

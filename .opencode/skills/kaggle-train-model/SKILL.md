@@ -38,8 +38,17 @@ Source: `notebooks/shrimp/push_v2/` (`train_shrimp_v2.py` +
   re-apply the fallback in the push copy.
 - `notebooks/shrimp/push*/` must never be committed.
 
+## Post-training calibration (kernel v11+, automatic)
+
+- The kernel runs a conf-threshold calibration inline right after training
+  (section 5b of the push script) on the packed dataset's **VAL split only**
+  — never the held-out eval/test split — and emits `calibrated_conf.json`
+  next to `best.pt` in `/kaggle/working`. Check the `CALIBRATE BEST` line in
+  the kernel log; auto_deploy picks the file up automatically.
+
 ## Verify
 
 - `kaggle kernels status` reaches `COMPLETE` (then use the
-  `kaggle-download-deploy` skill to fetch + deploy `best.pt`).
+  `kaggle-download-deploy` skill to fetch + deploy `best.pt` +
+  `calibrated_conf.json`).
 - On failure, the pulled log identifies the root cause before any retry.

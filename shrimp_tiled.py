@@ -156,36 +156,25 @@ SNAIL_CONF_OVERRIDE = None  # user-set class-1 (snail) threshold; None = use pro
 #
 # 2026-11-05 model retirement: all legacy/8x2/4-tile-v1 weights were retired
 # after a full re-eval on the expanded eval split (class-0 F1 0.60-0.79, vs
-# 0.883 for the 4-tile v2). shrimp_snail_4tile_v2.pt is the only fine-tuned
-# model left; its registry entry below is also the default-profile fallback.
+# 0.883 for the 4-tile v2).
+# 2026-11-19 retirement: shrimp_snail_4tile_v2.pt (0.883) and the 4x2 annotator
+# shrimp_snail_annot_4x2.pt (0.897, within noise of v7 and beaten by v7 in
+# hands-on /label use) were retired — files deleted, registry entries removed.
+# shrimp_snail_4tile_v7.pt is the only fine-tuned model left and the
+# default-profile fallback.
 #
 # Dedicated inference: a model whose geometry differs from the generic path
 # gets a named detect function registered in DETECT_BY_MODEL; detect_for()
 # dispatches to it. The stateful live path (update()) applies the same
 # profile (incl. TRIM) via set_config().
 MODEL_CONFIGS = {
-    # 4-tile v2 (2026-10-25): same 2x2 grid as v1 but the edge trim cut from 10% to
-    # 5% (the 10% border was excluding real shrimp) and IMGSZ raised 512 -> 640.
-    # The smaller trim enlarges the native tiles (1024x576 -> 1152x648), which
-    # at IMGSZ 512 would have SHRUNK the per-shrimp network resolution (scale
-    # 0.500 -> 0.444); IMGSZ 640 restores and exceeds it (scale 0.556) to fix
-    # the box-size localization misses (detections ran ~29% too tall at 512).
-    # ~1.1 s/pass on the Pi 5 CPU (vs 0.7 s for v1, ~2 s for the 8x2 models).
-    "shrimp_snail_4tile_v2.pt": dict(
-        ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
-        TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=640,
-        TRIM=0.05,
-        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
-        CONF_SHRIMP=0.5,
-        CLASSES=2, CONF_SNAIL=0.25,
-        MOTION_GATE_TINY_MAX=40,
-    ),
-    # 4-tile v7 (2026-11-16): kernel v7 retrain on the verified-labels-only
-    # dataset (lufre1/shrimp-in-domain-4tile-v6-verified, 778 proofread frames).
-    # Trained at the identical v2 layout (2x2 @ 640 over the 5%-trimmed frame),
-    # so it gets the same profile. Added ALONGSIDE v2 (still the live default)
-    # for A/B testing via the dashboard dropdown. Eval class-0 F1 0.902 vs
-    # 0.883 for v2 on the frozen 55-frame split.
+    # 4-tile v7 (2026-11-16, live default since 2026-11-19): kernel v7 retrain on
+    # the verified-labels-only dataset
+    # (lufre1/shrimp-in-domain-4tile-v6-verified, 778 proofread frames), fresh
+    # yolo11n. Layout: 2x2 @ 640 over the 5%-trimmed frame (tiles 1152x648
+    # native, letterbox scale 0.556), the same grid v2 used. Class-0 F1 0.902
+    # (P 0.912 / R 0.892) on the frozen 55-frame eval split vs 0.883 for v2.
+    # ~1.1 s/pass on the Pi 5 CPU.
     "shrimp_snail_4tile_v7.pt": dict(
         ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
         TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=640,
@@ -197,8 +186,8 @@ MODEL_CONFIGS = {
     ),
     # Snail annotator (1-class snail; the /label aid run by annotate_snails.py).
     # Trained at the legacy 8x2 @ 416 layout — kept as its own entry so the
-    # annotator still runs at its true training layout now that the retired
-    # shrimp models' entries are gone. Not a shrimp model, not in the live UI.
+    # annotator still runs at its true training layout. Not a shrimp model,
+    # not in the live UI.
     "snail_annotator_416.pt": dict(
         ROI_TL=(0.0, 0.30), ROI_BR=(1.0, 1.0),
         TILE_COLS=8, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=416,
@@ -207,7 +196,7 @@ MODEL_CONFIGS = {
         MOTION_GATE_TINY_MAX=40,
     ),
 }
-DEFAULT_MODEL_CONFIG = "shrimp_snail_4tile_v2.pt"
+DEFAULT_MODEL_CONFIG = "shrimp_snail_4tile_v7.pt"
 
 
 def set_config(model_name):
@@ -264,6 +253,31 @@ def active_conf_snail():
     """Effective class-1 threshold: user override if set, else the active
     profile's CONF_SNAIL."""
     return SNAIL_CONF_OVERRIDE if SNAIL_CONF_OVERRIDE is not None else CONF_SNAIL
+
+
+def load_conf_profile(path):
+    """Load a calibrated conf profile JSON (calibrate_conf.py output, i.e.
+    {"profile": {"CONF_SHRIMP": .., "CONF_SNAIL": ..}, ...}, or a flat
+    {"CONF_SHRIMP": .., "CONF_SNAIL": ..} dict) -> {"CONF_SHRIMP": float,
+    "CONF_SNAIL": float}. Single definition of the on-disk format, shared by
+    eval_against_labels.py, auto_deploy.py and the live sidecar loader."""
+    import json
+    with open(path) as f:
+        prof = json.load(f)
+    prof = prof.get("profile", prof)
+    out = {"CONF_SHRIMP": float(prof["CONF_SHRIMP"])}
+    if "CONF_SNAIL" in prof:
+        out["CONF_SNAIL"] = float(prof["CONF_SNAIL"])
+    return out
+
+
+def apply_conf_profile(profile):
+    """Apply a conf profile dict (load_conf_profile output) as the live
+    per-class overrides. The dashboard sliders can still overwrite them
+    afterwards (they write the same override globals)."""
+    set_conf_override(profile["CONF_SHRIMP"])
+    if "CONF_SNAIL" in profile:
+        set_snail_conf_override(profile["CONF_SNAIL"])
 
 
 def _roi_rect(W, H, roi_tl=None, roi_br=None, trim=None):
@@ -472,20 +486,12 @@ def _make_4tile_trimmed_detect(model_name):
     return fn
 
 
-def detect_snail_4tile_v2(model, img, on_tile=None, tile_indices=None):
-    """Dedicated inference for shrimp_snail_4tile_v2.pt (shared trimmed-4-tile
-    factory; kept as a named wrapper)."""
-    return _make_4tile_trimmed_detect("shrimp_snail_4tile_v2.pt")(
-        model, img, on_tile=on_tile, tile_indices=tile_indices)
-
-
 # Dedicated per-model inference registry: a model whose geometry differs from
 # the generic path has an entry here, and detect_for() dispatches to it;
 # models without one use the generic detect_tiled() at their set_config()
-# profile. (2026-11-05: only the 4-tile v2 model remained after retirement;
-# 2026-11-16: v7 added alongside it for A/B testing.)
+# profile. (2026-11-19: after the v2/annot_4x2 retirement, v7 is the only
+# fine-tuned model and the only entry here.)
 DETECT_BY_MODEL = {
-    "shrimp_snail_4tile_v2.pt": detect_snail_4tile_v2,
     "shrimp_snail_4tile_v7.pt": _make_4tile_trimmed_detect("shrimp_snail_4tile_v7.pt"),
 }
 

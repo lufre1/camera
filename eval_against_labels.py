@@ -8,8 +8,13 @@ precision/recall/F1.
 
 Usage:
     python eval_against_labels.py --model best.pt
-    python eval_against_labels.py --model shrimp_snail_4tile_v2.pt \
-        --images shrimp_dataset/eval/images --labels shrimp_dataset/eval/labels
+    python eval_against_labels.py --model best.pt --conf-profile calibrated_conf.json
+
+Defaults to the larger stratified split shrimp_dataset/eval2/ when present
+(legacy shrimp_dataset/eval/ otherwise); override with --images/--labels.
+--conf-profile applies a val-calibrated threshold profile (calibrate_conf.py
+output) — calibration must only ever run on the val split, never on this
+eval/test split.
 """
 import argparse
 import glob
@@ -20,6 +25,16 @@ from ultralytics import YOLO
 import shrimp_tiled
 
 MATCH_IOU = 0.5
+
+
+def default_eval_dir(kind):
+    """Default eval split directory for images/labels: the larger stratified
+    shrimp_dataset/eval2/ when it exists (canonical since 2026-11-30), else
+    the legacy 55-frame shrimp_dataset/eval/."""
+    d = os.path.join("shrimp_dataset", "eval2", kind)
+    if os.path.isdir(d):
+        return d
+    return os.path.join("shrimp_dataset", "eval", kind)
 
 
 def load_gt(label_path, W, H, roi=None):
@@ -98,9 +113,17 @@ def tile_col_of(cx, W):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt")
-    ap.add_argument("--images", default="shrimp_dataset/eval/images")
-    ap.add_argument("--labels", default="shrimp_dataset/eval/labels")
+    ap.add_argument("--model", default="shrimp_snail_4tile_v7.pt")
+    ap.add_argument("--images", default=default_eval_dir("images"))
+    ap.add_argument("--labels", default=default_eval_dir("labels"))
+    ap.add_argument("--conf-profile", default=None,
+                    help="calibrated conf profile JSON (calibrate_conf.py "
+                         "output; e.g. calibrated on the packed VAL split) to "
+                         "apply as the per-class conf thresholds during this "
+                         "eval. Without it, the active profile's defaults are "
+                         "used. NOTE: the profile itself must have been "
+                         "calibrated on the VAL split only — never on this "
+                         "eval/test split.")
     ap.add_argument("--roi", type=float, nargs=4,
                     metavar=("L", "T", "R", "B"), default=None,
                     help="override ROI as fractions of frame (left top right bottom)")
@@ -123,6 +146,13 @@ def main() -> int:
     # Match the tiling layout to the model being evaluated (per-model config),
     # so inference is true to that model's training. Defaults to the model name.
     shrimp_tiled.set_config(args.model_config or args.model)
+
+    if args.conf_profile:
+        prof = shrimp_tiled.load_conf_profile(args.conf_profile)
+        shrimp_tiled.apply_conf_profile(prof)
+        print(f"applying calibrated conf profile {args.conf_profile}: "
+              f"CONF_SHRIMP={prof['CONF_SHRIMP']} "
+              f"CONF_SNAIL={prof.get('CONF_SNAIL')}", flush=True)
 
     if args.roi is not None:
         l, t, r, b = args.roi
