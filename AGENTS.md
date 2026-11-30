@@ -96,6 +96,17 @@ detection.
   band is ~±0.015, so the +0.02 gate is meaningful). Confidence calibration
   added to the loop (see "Calibration"): post-training, pre-eval, on the
   packed VAL split ONLY.
+- 2026-11-30 kernel v11 launched: dataset v8
+  (`lufre1/shrimp-in-domain-4tile-v8-verified` = all labeled frames EXCLUDING
+  the 175-frame eval2 split — repacked 2026-11-30 so eval2 never leaks into
+  training; negatives re-mined with live v7), fresh yolo11n 100 ep same
+  recipe, PLUS the inline val-only conf calibration (section 5b ->
+  `calibrated_conf.json` in the kernel output, applied by auto_deploy to the
+  new model's eval; on deploy also written as `<model>.conf.json` sidecar).
+  Reboot-proof deploy watcher: `/etc/cron.d/v11deploy` ->
+  `/usr/local/bin/v11_deploy_watch.sh` (every 10 min, runs as user pi — the
+  v9 watcher ran as root and its kaggle CLI had no creds; marker
+  `/home/pi/.v11_deploy_done`, self-removing).
 - Retired 2026-11-05 (files deleted, registry entries removed, out of the UI
   and `switch_model()` allowed list) after re-eval on the expanded eval split —
   class-0 F1: `shrimp_red_n.pt` 0.602, `shrimp_red_8x1.pt` 0.727,
