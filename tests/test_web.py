@@ -80,7 +80,7 @@ class WebTests(unittest.TestCase):
 
     def test_index_offers_only_live_models(self):
         html = self.client.get("/").get_data(as_text=True)
-        self.assertIn("shrimp_snail_4tile_v2.pt", html)
+        self.assertIn("shrimp_snail_4tile_v7.pt", html)
         self.assertIn("yolo11n.pt", html)
         # The 1-class snail annotator must not be switchable on the live page.
         self.assertNotIn("snail_annotator_416.pt", html)
@@ -103,7 +103,7 @@ class WebTests(unittest.TestCase):
         # throwaway dir so the result does not depend on the host's files.
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(state, "REPO", tmp):
-            for f in ("b_free.pt", "shrimp_snail_4tile_v2.pt",
+            for f in ("b_free.pt", "shrimp_snail_4tile_v7.pt",
                       "snail_annotator_416.pt"):
                 open(os.path.join(tmp, f), "w").close()
             ann = self.client.get("/api/models?scope=annotate").get_json()
@@ -112,10 +112,10 @@ class WebTests(unittest.TestCase):
         # /api/label/annotate accepts): not the 1-class snail annotator, not
         # unregistered files.
         self.assertEqual([m["name"] for m in ann["models"]],
-                         ["shrimp_snail_4tile_v2.pt"])
+                         ["shrimp_snail_4tile_v7.pt"])
         # eval lists every .pt on disk, registered first.
         self.assertEqual([m["name"] for m in ev["models"]],
-                         ["shrimp_snail_4tile_v2.pt", "snail_annotator_416.pt",
+                         ["shrimp_snail_4tile_v7.pt", "snail_annotator_416.pt",
                           "b_free.pt"])
         # the old one-off endpoint is gone; /api/models is the only list API.
         self.assertEqual(self.client.get("/api/eval/models").status_code, 404)

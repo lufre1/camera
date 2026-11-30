@@ -12,8 +12,8 @@ switch via the UI).
 ## Runbook
 
 1. `shrimp_tiled.py` — add an entry to `MODEL_CONFIGS` (see the existing
-   `shrimp_snail_4tile_v2.pt` entry for the shape). Key = the bare filename
-   (e.g. `shrimp_snail_4tile_v2.pt`). All fields, at the layout/resolution the
+   `shrimp_snail_4tile_v7.pt` entry for the shape). Key = the bare filename
+   (e.g. `shrimp_snail_4tile_v7.pt`). All fields, at the layout/resolution the
    model was TRAINED at: `ROI_TL, ROI_BR, TILE_COLS, TILE_ROWS, TILE_OVERLAP,
    IMGSZ, CONF_BY_SIZE, MOTION_GATE_TINY_MAX`, plus `CLASSES`, `CONF_SHRIMP`
    and (for 2-class models) `CONF_SNAIL`.

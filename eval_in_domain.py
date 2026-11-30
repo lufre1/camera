@@ -23,7 +23,7 @@ import cv2
 from ultralytics import YOLO
 import shrimp_tiled
 
-MODEL = "shrimp_snail_4tile_v2.pt"
+MODEL = "shrimp_snail_4tile_v7.pt"
 
 
 def main() -> int:

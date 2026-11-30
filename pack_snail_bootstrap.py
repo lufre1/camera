@@ -158,7 +158,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--push", action="store_true",
                     help="push the dataset to Kaggle with the kaggle CLI")
-    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt",
+    ap.add_argument("--model", default="shrimp_snail_4tile_v7.pt",
                     help="tiling profile (a key of shrimp_tiled.MODEL_CONFIGS)")
     ap.add_argument("--refined-list", default=None, metavar="FILE",
                     help="one frame stem per line; only these frames provide "

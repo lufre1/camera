@@ -74,10 +74,10 @@ class TilingTests(unittest.TestCase):
         self.assertEqual(st._conf_for_size(39, ladder), 0.25)
         self.assertEqual(st._conf_for_size(40, ladder), 0.15)
 
-    def test_v2_detection_uses_its_own_2x2_trimmed_layout(self):
+    def test_v7_detection_uses_its_own_2x2_trimmed_layout(self):
         img = np.zeros((500, 1000, 3), dtype=np.uint8)
         model = FakeModel(boxes=[((10, 10, 60, 60), 0.9, 0)])
-        dets = st.detect_snail_4tile_v2(model, img)
+        dets = st.detect_for("shrimp_snail_4tile_v7.pt", model, img)
 
         self.assertEqual(len(model.calls), 4)
         self.assertTrue(all(c["imgsz"] == 640 for c in model.calls))
@@ -87,12 +87,12 @@ class TilingTests(unittest.TestCase):
         self.assertEqual(xs[0][0], 60)      # 5% trim (50 px) + tile-local x1
         self.assertEqual(xs[-1][1], 560)    # + second column offset (450 px)
 
-    def test_v2_detection_honors_ui_conf_overrides(self):
+    def test_v7_detection_honors_ui_conf_overrides(self):
         img = np.zeros((200, 200, 3), dtype=np.uint8)
         st.set_conf_override(0.9)
         st.set_snail_conf_override(0.8)
         model = FakeModel()
-        st.detect_snail_4tile_v2(model, img)
+        st.detect_for("shrimp_snail_4tile_v7.pt", model, img)
         self.assertTrue(model.calls)
         self.assertTrue(all(c["conf"] == 0.8 for c in model.calls))
 

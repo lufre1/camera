@@ -39,7 +39,10 @@ import shrimp_tiled
 
 ROOT = "shrimp_dataset"
 SEEDED_MANIFEST = os.path.join(ROOT, "seeded.txt")
-MODEL = "shrimp_snail_4tile_v2.pt"
+# Seeding model (2026-11-18): v7 — user-tested in /label as faster (~1 s/pass
+# at 2x2 @ 640 vs ~2.9 s for the 4x2 annotator) and better boxes than both v2
+# and shrimp_snail_annot_4x2.pt; best class-0 F1 (0.902) on the eval split.
+MODEL = "shrimp_snail_4tile_v7.pt"
 
 
 def mark_seeded(name):
@@ -82,16 +85,37 @@ def main() -> int:
     ap.add_argument("--min-conf-snail", type=float, default=None,
                     help="drop snail (class 1) boxes below this confidence "
                          "(default: same as --min-conf)")
+    ap.add_argument("--model", default=MODEL,
+                    help="detection model to seed with (default: %(default)s)")
+    ap.add_argument("--only-seeded", action="store_true",
+                    help="process ONLY frames listed in seeded.txt (the "
+                         "pending-proofread set) and re-label those, even "
+                         "without --overwrite; human-verified frames are "
+                         "never touched")
     args = ap.parse_args()
     skip_existing = args.only_missing and not args.overwrite
+    if args.only_seeded:
+        skip_existing = False
     min_conf_snail = args.min_conf if args.min_conf_snail is None \
         else args.min_conf_snail
 
     os.makedirs(f"{ROOT}/labels", exist_ok=True)
     os.makedirs(f"{ROOT}/annotated", exist_ok=True)
-    shrimp_tiled.set_config(MODEL)
-    model = YOLO(MODEL)
+    model_name = args.model
+    shrimp_tiled.set_config(model_name)
+    model = YOLO(model_name)
     files = sorted(glob.glob(f"{ROOT}/raw/*.jpg"))
+    if args.only_seeded:
+        try:
+            with open(SEEDED_MANIFEST) as f:
+                seeded_names = {line.strip() for line in f if line.strip()}
+        except OSError:
+            seeded_names = set()
+        files = [p for p in files if os.path.basename(p) in seeded_names]
+        missing_raw = seeded_names - {os.path.basename(p) for p in files}
+        if missing_raw:
+            print(f"warning: {len(missing_raw)} seeded frames have no image in "
+                  f"{ROOT}/raw/ (left as-is): {sorted(missing_raw)[:5]} ...")
     if not files:
         print(f"no images in {ROOT}/raw/ — run capture_frames.py first")
         return 1
@@ -107,7 +131,7 @@ def main() -> int:
             print(f"unreadable: {p}")
             continue
         H, W = img.shape[:2]
-        dets = [d for d in shrimp_tiled.detect_for(MODEL, model, img)
+        dets = [d for d in shrimp_tiled.detect_for(model_name, model, img)
                 if d[0] >= (min_conf_snail if d[1] == 1 else args.min_conf)]
         if not dets:
             # never write an empty label file — leave the frame unlabeled

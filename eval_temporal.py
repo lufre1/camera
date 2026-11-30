@@ -16,9 +16,9 @@ stateless result (detect_tiled per frame, no tracker) for the same clip so the
 delta from the temporal path is explicit.
 
 Usage:
-    python eval_temporal.py --model shrimp_snail_4tile_v2.pt --clip shrimp_dataset/clips/clip_X
-    python eval_temporal.py --model shrimp_snail_4tile_v2.pt \
-        --images <dir> --labels <dir> --model-config shrimp_snail_4tile_v2.pt
+    python eval_temporal.py --model shrimp_snail_4tile_v7.pt --clip shrimp_dataset/clips/clip_X
+    python eval_temporal.py --model shrimp_snail_4tile_v7.pt \
+        --images <dir> --labels <dir> --model-config shrimp_snail_4tile_v7.pt
 """
 import argparse
 import glob
@@ -52,7 +52,7 @@ def run_stateless(model, img):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="shrimp_snail_4tile_v2.pt")
+    ap.add_argument("--model", default="shrimp_snail_4tile_v7.pt")
     ap.add_argument("--clip", default=None,
                     help="clip dir with images/ + labels/ (from capture_clip.py)")
     ap.add_argument("--images", default=None, help="override images dir")

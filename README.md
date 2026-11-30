@@ -70,7 +70,7 @@ lazily; it does need `flask`, `opencv-python-headless`, `numpy` and `psutil`.
 
 ## Models
 
-The live detector is `shrimp_snail_4tile_v2.pt` (2-class, 2x2 tiles at IMGSZ
+The live detector is `shrimp_snail_4tile_v7.pt` (2-class, 2x2 tiles at IMGSZ
 640 over the frame trimmed 5% per edge). `shrimp_tiled.MODEL_CONFIGS` holds the
 tiling profile for every model; `stream_app/state.py` derives the selectable
 list from it, so the dashboard dropdown and `/api/switch_model` stay in sync.
