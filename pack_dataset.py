@@ -680,6 +680,10 @@ def main():
     ap.add_argument("--out", default=None,
                     help="output folder for the packed dataset (default: "
                          "shrimp_in_domain_<model-stem>)")
+    ap.add_argument("--dataset-id", default=None,
+                    help="Kaggle dataset slug (default: derived from --model as "
+                         "shrimp-in-domain-<model-stem>); used for the "
+                         "dataset-metadata.json id and title")
     ap.add_argument("--mine-negatives", default=None, metavar="MODEL",
                     help="first run mine_hard_negatives.py with MODEL (the "
                          "detection model that produces the FPs), tiling at "
@@ -693,8 +697,9 @@ def main():
     model_stem = os.path.splitext(os.path.basename(args.model))[0]
     out = args.out or os.path.join(ROOT, f"shrimp_in_domain_{model_stem}")
     # Kaggle dataset slugs allow only alphanumeric + '-', so map '_' -> '-'.
-    dataset_id = f"shrimp-in-domain-{model_stem.replace('_', '-')}"
-    title = f"Shrimp In-Domain ({model_stem}, tiled)"
+    dataset_id = args.dataset_id or f"shrimp-in-domain-{model_stem.replace('_', '-')}"
+    # Dataset titles must be 6-50 chars, so derive a short one from the slug.
+    title = f"Shrimp In-Domain {dataset_id.replace('shrimp-in-domain-', '')}"[:50]
     desc = (f"In-domain frames from the tank camera, cropped to the detection "
             f"ROI and sampled as random crops (90% anchored on a box, "
             f"class-balanced toward shrimp, 10% empty background) at the live "
