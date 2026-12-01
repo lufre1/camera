@@ -314,14 +314,29 @@ def _roi_rect(W, H, roi_tl=None, roi_br=None, trim=None):
             ty0 + int((ty1 - ty0) * roi_br[1]))
 
 
+def _effective_roi(roi_tl, roi_br, trim):
+    """trim∘ROI as frame fractions (l, t, r, b): the trim is cut from each
+    frame edge first, then the ROI fractions apply within the trimmed frame."""
+    t = trim
+    return (t + (1 - 2 * t) * roi_tl[0], t + (1 - 2 * t) * roi_tl[1],
+            t + (1 - 2 * t) * roi_br[0], t + (1 - 2 * t) * roi_br[1])
+
+
 def effective_roi_frame():
-    """Detectable region as frame fractions (l, t, r, b): the active profile's
-    trim applied first, then its ROI within the trimmed frame. Eval uses this
-    to exclude GT boxes that are structurally undetectable (outside the region
-    the tiler ever sees)."""
-    t = TRIM
-    return (t + (1 - 2 * t) * ROI_TL[0], t + (1 - 2 * t) * ROI_TL[1],
-            t + (1 - 2 * t) * ROI_BR[0], t + (1 - 2 * t) * ROI_BR[1])
+    """Detectable region as frame fractions (l, t, r, b) for the ACTIVE
+    profile (module globals). Eval uses this to exclude GT boxes that are
+    structurally undetectable (outside the region the tiler ever sees)."""
+    return _effective_roi(ROI_TL, ROI_BR, TRIM)
+
+
+def effective_roi_for(model_name):
+    """effective_roi_frame() for a named model's registered profile, without
+    touching the active module globals. Unknown names fall back to the active
+    profile."""
+    prof = MODEL_CONFIGS.get(model_name)
+    if prof is None:
+        return effective_roi_frame()
+    return _effective_roi(prof["ROI_TL"], prof["ROI_BR"], prof.get("TRIM", 0.0))
 
 
 def _tiles(w, h, cols, rows, overlap):

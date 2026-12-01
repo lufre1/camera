@@ -25,6 +25,8 @@ LABEL_RAW_DIR = os.path.join(LABEL_ROOT, "raw")
 LABEL_LABELS_DIR = os.path.join(LABEL_ROOT, "labels")
 EVAL_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval", "images")
 EVAL_LABELS_DIR = os.path.join(LABEL_ROOT, "eval", "labels")
+EVAL2_IMAGES_DIR = os.path.join(LABEL_ROOT, "eval2", "images")
+EVAL2_LABELS_DIR = os.path.join(LABEL_ROOT, "eval2", "labels")
 CLIPS_ROOT = os.path.join(LABEL_ROOT, "clips")
 # Manifest of frames whose label file was written by auto_annotate.py and not
 # yet proofread via /label (one frame filename per line). Derived state —
@@ -36,8 +38,10 @@ TIMELAPSE_DIR = os.environ.get("TIMELAPSE_DIR", "/home/pi/Desktop/timelapse")
 
 # --- Model catalog ---------------------------------------------------------
 DEFAULT_MODEL_NAME = shrimp_tiled.DEFAULT_MODEL_CONFIG
-NEW_MODEL_PATH = DEFAULT_MODEL_NAME   # /eval "before" -> currently deployed
-OLD_MODEL_PATH = "yolo11n.pt"         # /eval "after"  -> pre-fine-tune baseline
+# /eval compares two user-selected models ("A" vs "B") on a held-out split.
+# Side A defaults to the pre-fine-tune baseline; side B defaults at request
+# time to whatever model is currently live (state.current_model_name).
+EVAL_BASELINE_MODEL = "yolo11n.pt"
 
 BASE_MODELS = ("yolo11n.pt", "yolo11s.pt", "yolo11m.pt")
 MODEL_LABELS = {
@@ -56,6 +60,36 @@ TILED_MODELS = {
     if profile.get("CLASSES", 1) >= 2
 }
 SELECTABLE_MODELS = BASE_MODELS + tuple(TILED_MODELS)
+
+
+# --- Held-out eval splits (/eval viewer) ------------------------------------
+def eval_split_dirs(split):
+    """(images_dir, labels_dir) for an eval split name, or None if unknown."""
+    return {
+        "eval": (EVAL_IMAGES_DIR, EVAL_LABELS_DIR),
+        "eval2": (EVAL2_IMAGES_DIR, EVAL2_LABELS_DIR),
+    }.get(split)
+
+
+def eval_splits():
+    """Available eval splits as [{"name", "count"}], most frames first."""
+    out = []
+    for name in ("eval2", "eval"):
+        images_dir, _ = eval_split_dirs(name)
+        if os.path.isdir(images_dir):
+            n = len([f for f in os.listdir(images_dir)
+                     if f.lower().endswith((".jpg", ".jpeg", ".png"))])
+            out.append({"name": name, "count": n})
+    return out
+
+
+def default_eval_split():
+    """The split /eval opens on: eval2 (the current gate split) when populated,
+    else the legacy eval/."""
+    images_dir, _ = eval_split_dirs("eval2")
+    if os.path.isdir(images_dir) and os.listdir(images_dir):
+        return "eval2"
+    return "eval"
 
 # --- Detection / collection ------------------------------------------------
 SHRIMP_TILED_ENABLED = True

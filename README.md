@@ -17,7 +17,7 @@ stream_app/
   detection.py          tiled-detector worker, overlay PNG, system stats
   web.py                Flask factory + dashboard/API routes
   labels.py             /label page + label API
-  evalview.py           /eval page + old/new/GT overlay API
+  evalview.py           /eval page + model A/B/GT overlay API (cached, split-aware)
 shrimp_tiled.py         tiling core, motion gate, tracker, profiled inference
 templates/ static/      HTML templates and JS/CSS assets
 tests/                  unittest suite (no camera or weights required)

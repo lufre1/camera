@@ -337,6 +337,54 @@ class WebTests(unittest.TestCase):
             "/eval/annotated/whatever.jpg/bogus.png").status_code, 400)
         self.assertEqual(self.client.get(
             "/eval/annotated/../x.jpg/gt.png").status_code, 404)
+        # legacy "old"/"new" layer names are gone; only a/b/gt are valid
+        self.assertEqual(self.client.get(
+            "/eval/annotated/whatever.jpg/old.png").status_code, 400)
+        # unknown split rejected on every eval endpoint
+        self.assertEqual(self.client.get(
+            "/eval/annotated/whatever.jpg/gt.png?split=bogus").status_code, 400)
+        self.assertEqual(self.client.get(
+            "/api/eval/frames?split=bogus").status_code, 400)
+        self.assertEqual(self.client.get(
+            "/eval/frame/whatever.jpg?split=bogus").status_code, 400)
+        # missing frame in a valid split
+        self.assertEqual(self.client.get(
+            "/eval/annotated/whatever.jpg/gt.png").status_code, 404)
+
+    def test_eval_frames_split_selection(self):
+        with tempfile.TemporaryDirectory() as ev1, \
+                tempfile.TemporaryDirectory() as ev2:
+            os.makedirs(os.path.join(ev1, "images"))
+            os.makedirs(os.path.join(ev1, "labels"))
+            os.makedirs(os.path.join(ev2, "images"))
+            os.makedirs(os.path.join(ev2, "labels"))
+            cv2.imwrite(os.path.join(ev1, "images", "a.jpg"),
+                        np.full((8, 8, 3), 200, dtype=np.uint8))
+            for n in ("b.jpg", "c.jpg"):
+                cv2.imwrite(os.path.join(ev2, "images", n),
+                            np.full((8, 8, 3), 200, dtype=np.uint8))
+            with mock.patch.object(state, "EVAL_IMAGES_DIR",
+                                   os.path.join(ev1, "images")), \
+                 mock.patch.object(state, "EVAL_LABELS_DIR",
+                                   os.path.join(ev1, "labels")), \
+                 mock.patch.object(state, "EVAL2_IMAGES_DIR",
+                                   os.path.join(ev2, "images")), \
+                 mock.patch.object(state, "EVAL2_LABELS_DIR",
+                                   os.path.join(ev2, "labels")):
+                # default split prefers a populated eval2
+                r = self.client.get("/api/eval/frames").get_json()
+                self.assertEqual(r["split"], "eval2")
+                self.assertEqual(r["frames"], ["b.jpg", "c.jpg"])
+                self.assertEqual([s["name"] for s in r["splits"]],
+                                 ["eval2", "eval"])
+                r = self.client.get("/api/eval/frames?split=eval").get_json()
+                self.assertEqual(r["split"], "eval")
+                self.assertEqual(r["frames"], ["a.jpg"])
+                # the frame route serves from the selected split
+                self.assertEqual(self.client.get(
+                    "/eval/frame/a.jpg?split=eval").status_code, 200)
+                self.assertEqual(self.client.get(
+                    "/eval/frame/a.jpg?split=eval2").status_code, 404)
 
 
 class PartialMergeTests(unittest.TestCase):

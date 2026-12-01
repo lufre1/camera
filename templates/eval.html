@@ -10,6 +10,7 @@
         .legend { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; font-size: 14px; }
         .legend label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
         .swatch { display: inline-block; width: 22px; height: 12px; border-radius: 3px; }
+        .hint { opacity: 0.6; font-size: 12px; }
     </style>
 </head>
 <body>
@@ -17,23 +18,25 @@
 {% set page_title = "Eval Split" %}
 {% include "_shell_open.html" %}
     <div class="bar">
+        <label>Split: <select id="selSplit"></select></label>
         <button class="nav" id="btnPrev">← Prev</button>
         <button class="nav" id="btnNext">Next →</button>
         <span id="status">loading…</span>
+        <span class="hint">←/→ to navigate</span>
     </div>
     <div class="bar legend">
-        <label><input type="checkbox" id="chkOld" checked><span class="swatch" style="background:var(--det-shrimp)"></span> Model A</label>
-        <label><input type="checkbox" id="chkNew" checked><span class="swatch" style="background:var(--det-b)"></span> Model B</label>
-        <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:var(--det-snail)"></span> Ground truth</label>
+        <label><input type="checkbox" id="chkA" checked><span class="swatch" style="background:var(--det-shrimp)"></span> Model A</label>
+        <label><input type="checkbox" id="chkB" checked><span class="swatch" style="background:var(--det-b)"></span> Model B</label>
+        <label><input type="checkbox" id="chkGt" checked><span class="swatch" style="background:#ffa500"></span> Ground truth</label>
     </div>
     <div class="bar">
-        <label>Model A: <select id="selOld"></select></label>
-        <label>Model B: <select id="selNew"></select></label>
+        <label>Model A: <select id="selA"></select></label>
+        <label>Model B: <select id="selB"></select></label>
     </div>
     <div id="stage">
         <img id="frame" alt="" crossorigin="anonymous">
-        <img id="layerOld" class="layer" alt="" style="display:none">
-        <img id="layerNew" class="layer" alt="" style="display:none">
+        <img id="layerA" class="layer" alt="" style="display:none">
+        <img id="layerB" class="layer" alt="" style="display:none">
         <img id="layerGt" class="layer" alt="" style="display:none">
     </div>
 {% include "_shell_close.html" %}

@@ -56,7 +56,7 @@ def create_app():
         """Model choices for any UI selector: ?scope=live|annotate|eval.
 
         Single source of truth (state.model_options) shared by the dashboard
-        dropdown, /label's annotate model and /eval's old/new selectors.
+        dropdown, /label's annotate model and /eval's A/B selectors.
         Returns [{name, label}] plus the live model name as "current".
         """
         scope = request.args.get("scope", "live")
