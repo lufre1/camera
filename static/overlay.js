@@ -63,6 +63,14 @@
 
   function draw(data) {
     if (!ctx) return;
+    if (data && data.active === false) {
+      // AI toggle off (or detection inactive): clear immediately, no hold.
+      held = [];
+      heldAt = 0;
+      shown = [];
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      return;
+    }
     var frame = (data && data.frame) || [DEFAULT_W, DEFAULT_H];
     var sx = cv.width / (frame[0] || DEFAULT_W);
     var sy = cv.height / (frame[1] || DEFAULT_H);
