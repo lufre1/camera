@@ -107,6 +107,29 @@ detection.
   `/usr/local/bin/v11_deploy_watch.sh` (every 10 min, runs as user pi — the
   v9 watcher ran as root and its kaggle CLI had no creds; marker
   `/home/pi/.v11_deploy_done`, self-removing).
+- 2026-12-01 kernel v11 COMPLETE + gated deploy ran unattended (cron watcher,
+  auto_deploy on eval2): in-kernel val-only calibration picked
+  CONF_SHRIMP=0.45 / CONF_SNAIL=0.35 (val class-0 F1 0.9162, 3432 val crops);
+  new model on eval2 = **class-0 F1 0.882** with the calibrated profile
+  (P 0.866 / R 0.899, TP858 FP133 FN96), **0.886** at live defaults
+  (P 0.878 / R 0.893) vs v7 baseline 0.904 -> **NOT DEPLOYED** (gate 0.924;
+  deltas -0.022/-0.018). v7 stays live. Calibration did NOT transfer:
+  CONF_SHRIMP 0.45 raised recall 0.893->0.899 but precision fell
+  0.915->0.866 (FP 79->133) — val crops are per-crop brightness-normalized,
+  eval2 is full-frame, so the val-optimal threshold is too low for
+  full-frame eval. Live defaults stay the eval reference.
+  FN analysis on eval2 (v7, per-box records): recall by SIZE is the binding
+  axis — big>80 0.957, small40-80 0.821 (62/102 FN), tiny<40 0.348; by
+  x-third it is FLAT (left 0.883 / mid 0.887 / right 0.914) — the
+  right-side-FN-cluster hypothesis is NOT supported as a position effect.
+  Lighting drift IS real: right half of the effective ROI is on average
+  -23 (median -32) vs left, >30 darker in 90/175 frames (worst 2026-08..11
+  capture days, up to -70), and 64% of shrimp FNs sit in right-dark frames —
+  but mostly because most frames are right-dark, not because right-side
+  boxes are missed. FPs (79) also concentrate in right-dark frames (67%).
+  Lever remains targeted small-box (40-80 px) labeling, esp. in dim
+  right-half frames of recent capture days; v12 candidate, re-mine negatives
+  with v7 first.
 - Retired 2026-11-05 (files deleted, registry entries removed, out of the UI
   and `switch_model()` allowed list) after re-eval on the expanded eval split —
   class-0 F1: `shrimp_red_n.pt` 0.602, `shrimp_red_8x1.pt` 0.727,
