@@ -184,6 +184,20 @@ MODEL_CONFIGS = {
         CLASSES=2, CONF_SNAIL=0.25,
         MOTION_GATE_TINY_MAX=40,
     ),
+    # 4-tile v11 (2026-12-01): kernel v11 on dataset v8 (all labels EXCLUDING the
+    # eval2 split), same 2x2 @ 640 / 5%-trim recipe as v7 — identical layout, so
+    # it reuses v7's profile shape. NOT gate-deployed (eval2 class-0 F1 0.882
+    # calibrated / 0.886 default vs v7 0.904, gate 0.924); switched live
+    # 2026-12-01 for user testing only — DEFAULT_MODEL_CONFIG stays v7.
+    "shrimp_snail_4tile_v11.pt": dict(
+        ROI_TL=(0.0, 0.0), ROI_BR=(1.0, 1.0),
+        TILE_COLS=2, TILE_ROWS=2, TILE_OVERLAP=0.0, IMGSZ=640,
+        TRIM=0.05,
+        CONF_BY_SIZE=[(40, 0.25), (float("inf"), 0.15)],
+        CONF_SHRIMP=0.5,
+        CLASSES=2, CONF_SNAIL=0.25,
+        MOTION_GATE_TINY_MAX=40,
+    ),
     # Snail annotator (1-class snail; the /label aid run by annotate_snails.py).
     # Trained at the legacy 8x2 @ 416 layout — kept as its own entry so the
     # annotator still runs at its true training layout. Not a shrimp model,
@@ -493,6 +507,8 @@ def _make_4tile_trimmed_detect(model_name):
 # fine-tuned model and the only entry here.)
 DETECT_BY_MODEL = {
     "shrimp_snail_4tile_v7.pt": _make_4tile_trimmed_detect("shrimp_snail_4tile_v7.pt"),
+    # v11 trained at the identical trimmed 2x2 layout -> same dedicated path.
+    "shrimp_snail_4tile_v11.pt": _make_4tile_trimmed_detect("shrimp_snail_4tile_v11.pt"),
 }
 
 

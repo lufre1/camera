@@ -130,6 +130,17 @@ detection.
   Lever remains targeted small-box (40-80 px) labeling, esp. in dim
   right-half frames of recent capture days; v12 candidate, re-mine negatives
   with v7 first.
+- 2026-12-01 v11 switched LIVE for user testing (NOT gate-passed):
+  `shrimp_snail_4tile_v11.pt` (= kernel v11 `best.pt`) registered in
+  `MODEL_CONFIGS` + `DETECT_BY_MODEL` at v7's exact layout (same recipe) and
+  labeled "TEST ONLY" in `MODEL_LABELS`; switched via `/api/switch_model`
+  after a service restart. Runs at LIVE DEFAULT conf (0.5/0.25) — the
+  val-calibrated sidecar (0.45/0.35) was deliberately NOT installed because
+  it cost precision on full-frame eval2 (FP 79->133); copy
+  `/tmp/opencode/kaggle_out_latest/calibrated_conf.json` to
+  `shrimp_snail_4tile_v11.conf.json` to try it. `DEFAULT_MODEL_CONFIG` stays
+  v7, so a reboot falls back to v7; switch back with
+  `POST /api/switch_model {"model":"shrimp_snail_4tile_v7.pt"}`.
 - Retired 2026-11-05 (files deleted, registry entries removed, out of the UI
   and `switch_model()` allowed list) after re-eval on the expanded eval split —
   class-0 F1: `shrimp_red_n.pt` 0.602, `shrimp_red_8x1.pt` 0.727,

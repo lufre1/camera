@@ -45,6 +45,7 @@ MODEL_LABELS = {
     "yolo11s.pt": "Small (Slower)",
     "yolo11m.pt": "Medium (Very Slow)",
     "shrimp_snail_4tile_v7.pt": "Shrimp+Snail 4-tile v7 640px (2x2, 5% trim) — live default",
+    "shrimp_snail_4tile_v11.pt": "Shrimp+Snail 4-tile v11 640px (2x2, 5% trim) — TEST ONLY (failed gate)",
 }
 # Only 2-class tiled models drive the live shrimp pipeline. The 1-class snail
 # annotator also has a MODEL_CONFIGS entry, but it must not activate the live
